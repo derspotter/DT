@@ -157,6 +157,10 @@ the earlier duplicate (409) and "unknown means never enqueued" rules; D7's check
 `readdir` and enqueue; D9 closes the redirect, refill and billable-quota gaps; D3's test fixture
 and assertions match the design.
 
+Codex pre-flight 5 (`spec-preflight-5.md`, same folder): D8's replay lifetime and later refusals,
+an unreachable D8 test, D9's return shape and payload. The rulings are folded in, marked
+**controller ruling (pre-flight 5)**; D8 stays bounded (worst case: a rare duplicate paid run).
+
 ## Decisions
 
 ### Backend reads
@@ -409,7 +413,8 @@ controller ruling (pre-flight 2).**
     them with `checkArtifactPath`, and only then runs today's existence and `readdir` checks
     (`app.js:4508-4514`) and enqueues. The task receives the checked paths and never rebuilds them,
     so a failed check answers its 404 before the `202`, before the page-count child and before any
-    Gemini upload. New `checkArtifactPath(root, target)`. It walks the components of
+    Gemini upload. These steps belong to a new attempt only; a replay of a known attempt id is
+    answered from the attempt map before them (D8, controller ruling, pre-flight 5). New `checkArtifactPath(root, target)`. It walks the components of
     `target` below `root`; every component that exists must be a real directory by `fs.lstatSync`
     (not a symlink); the deepest existing ancestor's `fs.realpathSync` must be strictly inside
     `fs.realpathSync(root)` (`startsWith(rootReal + path.sep)`, never equal). It runs on the
@@ -481,34 +486,47 @@ controller ruling (pre-flight 2).**
 
 **D8. Idempotent extraction attempts, shared by the request, the reply and the events (FE-73),
 controller ruling (pre-flight 1); delivery: pre-flight 2; user scoping: pre-flight 3; idempotent
-POST, eviction and reconnect placement: controller ruling (pre-flight 4).**
+POST and reconnect placement: pre-flight 4; replay window, boot id and refusals: controller
+ruling (pre-flight 5).**
+
+Scope note (controller, pre-flight 5): D8 stays bounded and simple. Its worst case is a rare
+duplicate paid extraction, not a security hole; where an outcome cannot be confirmed, the row
+says so and the user decides.
+
 - **Attempt id.** Each click on **Extract** makes an opaque id (`crypto.randomUUID()`).
   `extractBibliography(filename, { corpusId, attemptId })` (`frontend/src/lib/api.js:293`) sends it
   in the body. The route (`app.js:4477`) accepts `attemptId` when it is a string (checked first)
   matching `^[A-Za-z0-9_-]{8,64}$`; else `400 { error: 'Invalid attemptId' }`. An absent id is
-  allowed and means none (old clients; such runs get no attempt entry). The `202` body carries
-  `attempt_id` and `state`, and the structured `started` and `done` events (`sendEvent`, `:4532`,
-  `:4552`) carry `attempt_id`. Text log lines are unchanged.
-- **One server map, keyed by user and attempt.** In `createApp`:
-  `attempts`, a `Map` from the key `userId:attemptId` to `{ corpusId, filename, state, at }`, `state` one of
-  `queued`, `running`, `success`, `failed`, set at enqueue, at `started` and at `done`. It serves
-  the idempotent POST and the status GET; another user's id is never visible.
-- **Idempotent POST (controller ruling, pre-flight 4).** After the authorization, filename,
-  ownership and artifact checks (D7), the handler looks up `(user, attemptId)` and inserts it in
-  the same synchronous step, before enqueue:
-  - **new id:** insert `{ state: 'queued' }`, enqueue, answer `202 { attempt_id, state: 'queued' }`;
+  allowed and means none (old clients; such runs get no attempt entry). The structured `started`
+  and `done` events (`sendEvent`, `:4532`, `:4552`) carry `attempt_id`. Text log lines are
+  unchanged.
+- **Boot id.** `createApp` draws `bootId = crypto.randomUUID()` once per process. Every POST and
+  status GET reply carries `boot_id`; `/api/auth/me` (`app.js:3765`) carries it too, so the client
+  knows the current boot id from sign-in on. A restart changes it.
+- **One server map, keyed by user and attempt.** In `createApp`: `attempts`, a `Map` from the key
+  `userId:attemptId` to `{ corpusId, filename, state, at, endedAt }`, `state` one of `queued`,
+  `running`, `success`, `failed`, set at enqueue, at `started` and at `done` (`endedAt` at `done`).
+  It serves the idempotent POST and the status GET; another user's id is never visible.
+- **Replay window (controller ruling, pre-flight 5).** `REPLAY_WINDOW = 1 h`. A terminal entry is
+  kept until `endedAt + REPLAY_WINDOW`. Eviction removes only expired terminal entries. The cap is
+  1,000 entries; if, after removing expired entries, the map is full of active or unexpired
+  entries, a new attempt answers `429 { error: 'Too many extractions in progress' }` before
+  enqueue (backpressure). So within one process, a replay of any id inside the window finds its
+  entry. A restart empties the map (and kills running extractions); the boot id tells the client.
+- **Request order (controller ruling, pre-flight 5).** Authorization runs on every request, replay
+  or not: `requireAuthMiddleware`, `bindSubmittedCorpus`, `requireCorpusWriteAccess`, the
+  `attemptId` check, filename validation and the staged-owner check (`ownsStagedUpload`, a DB
+  lookup). Then the map lookup, before any filesystem check that only a new run needs:
   - **known id, same corpus and file:** never enqueue again; answer
-    `202 { attempt_id, state: <current state> }`;
-  - **known id, other corpus or file:** `409 { error: 'attemptId already used' }`, nothing enqueued.
-  So a retried POST is always safe, whatever happened to the first one.
-- **Eviction never forgets a live run (controller ruling, pre-flight 4).** At most 1,000 entries.
-  On insert, terminal entries (`success`, `failed`) older than 24 h are dropped, then, if still
-  full, the oldest terminal entries. `queued`/`running` entries are never evicted. If the cap is
-  full of active entries, the new attempt answers `429 { error: 'Too many extractions in progress' }`
-  before enqueue. A backend restart empties the map; extractions do not survive a restart either.
+    `202 { attempt_id, state, boot_id }` with the current state (a replay; no `corpora/` init, path
+    check, existence check or `readdir`);
+  - **known id, other corpus or file:** `409 { error: 'attemptId already used' }`, nothing enqueued;
+  - **new id:** the D7 steps (`corpora/` init, path checks, reuse selection, existence and
+    `readdir`), then, in one synchronous step with the capacity check, insert `{ state: 'queued' }`
+    and enqueue; answer `202 { attempt_id, state: 'queued', boot_id }`.
 - **Status GET.** `GET /api/extract-bibliography/attempts/:attemptId` (`requireAuthMiddleware`)
-  reads `(caller, attemptId)` and answers `{ state }` when the entry exists and the caller can
-  still read its corpus (`resolveCorpusRole`); otherwise `{ state: 'unknown' }`.
+  reads `(caller, attemptId)` and answers `{ state, boot_id }` when the entry exists and the caller
+  can still read its corpus (`resolveCorpusRole`); otherwise `{ state: 'unknown', boot_id }`.
 - **Attempt frames go to the initiating user only.** `broadcastEvent(payload)`
   (`logSocket.js:111-114`) gains an optional target: an extraction event that carries
   `attempt_id` also carries the initiator's `user_id` server-side, and `deliver` sends it only to
@@ -516,93 +534,107 @@ POST, eviction and reconnect placement: controller ruling (pre-flight 4).**
   sending. Events without an attempt id keep today's corpus delivery.
 - **Client map.** A module-level `extractionAttempts = new Map()` in `App.svelte`, key
   `${authUser.id}:${corpusId}:${backendFilename}`, value
-  `{ attemptId, status, message, resolved, checkDeferred }`. Sign-out (`sessionEpoch` bump,
-  `:1992`, `:2011`) clears it.
-- **Resolved vs unresolved.** An attempt is unresolved from the click until a POST or GET returns
-  a definite answer: a `202` with a state, a status reply `queued`/`running`/`success`/`failed`, or
-  a definite refusal of the POST (any 4xx: 400, 401, 403, 404, 409, 429), which proves nothing was
-  enqueued. While unresolved the row shows `extracting` and **Extract** is disabled. **`unknown`
-  never resolves an unresolved attempt**: the POST may still be on its way to the server.
-- **Ambiguous POST failures are retried with the same id (controller ruling, pre-flight 4).** A POST
-  that ends without a definite answer (no HTTP status: network error, timeout, aborted fetch; or a
-  gateway/server status 500, 502, 503, 504) is sent again with the **same** attempt id, with
-  backoff (2 s, 5 s, 10 s, then every 30 s) for as long as the page session lives. Thanks to the
-  idempotent POST a retry either starts the run once or reports the running attempt's state; it
-  never starts a second paid run. A failing status GET also leaves the attempt as it is.
-- **Who may change upload status.** Only, and only for an entry holding the same attempt id:
-  1. the POST reply (first send or retry) of `extractForItem` (`:2722`); this replaces the
-     `corpusScopeEpoch` drop (`stale()`, `:2730`), so after A→B→A the reply still lands; the
-     session check stays;
-  2. structured events (`handleExtractionFrame`, `:4509-4547`) whose `attempt_id` equals the
-     entry's id for `(user, event.corpus_id, filename)`; an event with no matching entry changes
-     nothing (no cross-tab adoption);
-  3. a status reply (below).
-  The text-log handler `updateExtractionProgressFromLog` (`:1127-1330`) stops changing upload
-  status: its `updateUploadByBackendFilename` call (`:1260`) goes; it still drives the progress
-  bar.
-- **Terminal wins.** Once an entry is `extracted` or `failed`, nothing later for that id changes
-  it: not a `202` or retry reply, and not a status reply that was in flight when the `done` event
-  arrived.
+  `{ attemptId, bootId, startedAt, status, message, resolved, ambiguous, checkDeferred, retryTimer }`.
+  `bootId` is the boot id known at the click. Sign-out (`sessionEpoch` bump, `:1992`, `:2011`)
+  clears the map and cancels every `retryTimer`.
+- **Row states.** Busy (`extracting`/`queued`, **Extract** disabled), terminal (`extracted`,
+  `failed`), or **outcome unknown**: message "Outcome unknown — check the seed list", **Extract**
+  enabled. Outcome unknown is terminal for the client entry.
+- **Resolving a submission.** An attempt is unresolved from the click until a definite answer:
+  - a `202` with a state, or a status reply `queued`/`running`/`success`/`failed`, from the same
+    boot id: resolved, applied;
+  - a 4xx (except 408) on the **first** POST, with no earlier ambiguous failure: `failed` with the
+    error text (nothing was enqueued);
+  - a 4xx (except 408) on a **retry** after an ambiguous failure is not proof about the first POST
+    (controller ruling, pre-flight 5: access or artifacts may have changed since): the client
+    sends one caller-scoped status GET; a definite state from the same boot id is applied,
+    anything else (`unknown`, another error, another boot id) makes the row outcome unknown.
+- **Ambiguous failures are retried with the same id, for at most 10 minutes (controller ruling,
+  pre-flight 5).** Ambiguous: no HTTP status (network error, timeout, aborted fetch), 408, 500,
+  502, 503, 504. The client resends the POST with the **same** id after 2 s, 5 s, 10 s, then every
+  30 s, until 10 minutes after the click (well inside the 1 h replay window). Before each send, the
+  scheduled retry rechecks that the session is unchanged and that the entry still holds this
+  attempt id unresolved; a `done` event for the attempt or a sign-out cancels the timer. Stops:
+  - a reply whose `boot_id` differs from the attempt's `bootId`: the server restarted, so a lost
+    first POST can no longer be told apart; no more retries; the row shows outcome unknown;
+  - 10 minutes elapsed without a definite answer: the same.
+- **Who may change upload status.** Only, and only for an entry holding the same attempt id: the
+  POST replies (first and retries; this replaces the `corpusScopeEpoch` drop, `stale()`, `:2730`,
+  so after A→B→A the reply still lands; the session check stays), structured events
+  (`handleExtractionFrame`, `:4509-4547`) whose `attempt_id` equals the entry's id for
+  `(user, event.corpus_id, filename)` (no cross-tab adoption), and status replies. The text-log
+  handler `updateExtractionProgressFromLog` (`:1127-1330`) stops changing upload status: its
+  `updateUploadByBackendFilename` call (`:1260`) goes; it still drives the progress bar.
+- **Terminal wins.** Once an entry is `extracted`, `failed` or outcome unknown, nothing later for
+  that id changes it, except that a `done` event for the attempt replaces outcome unknown with the
+  real result.
 - **Visible row.** An entry change updates the visible row (by `backendFilename`) only when the
   entry's user is the signed-in user and its corpus equals `currentCorpusId` exactly (numbers;
   `null` matches only `null`). No path writes rows of other corpora or another corpus's
   `localStorage` key.
 - **Status checks, for missed events.** A zero-yield or failed run leaves no ingest row, so the
-  ingest-runs poll cannot reveal it; the status GET does. It runs for a non-terminal entry of the
-  shown corpus:
-  - on restore (`restoreStoredUploads`), after overlaying the entry (non-terminal: `extracting`/
-    `queued`, **Extract** disabled, `:5041`);
-  - on log reconnect, inside the socket's `onopen` handler after its identity guard
-    (`if (logsSocket !== ws) return`, `App.svelte:4583-4584`), so a `done` emitted before the
-    socket opened is caught by the GET and one emitted after it by the socket (controller ruling,
-    pre-flight 4);
-  - while the attempt is unresolved, neither runs; the entry records `checkDeferred: true`, and one
-    GET follows the POST's `202` (pre-flight 3).
-  A reply applies only to an entry that still holds that attempt id and is not terminal:
-  `success`/`failed` apply as terminal, `queued`/`running` keep the row busy. `unknown` for a
-  resolved attempt (accepted, then lost by a restart, or the caller lost corpus access) drops the
-  entry and leaves the row idle (Extract enabled); for an unresolved attempt it is ignored.
+  ingest-runs poll cannot reveal it; the status GET does. For a resolved, non-terminal entry of
+  the shown corpus it runs on restore (`restoreStoredUploads`, after overlaying the busy state,
+  `:5041`) and on log reconnect, inside the socket's `onopen` handler after its identity guard
+  (`if (logsSocket !== ws) return`, `App.svelte:4583-4584`). While the attempt is unresolved
+  neither runs; the entry records `checkDeferred: true`, and one GET follows the `202`. A status
+  reply applies only to a resolved entry that still holds that attempt id and is not terminal:
+  `success`/`failed` apply as terminal, `queued`/`running` keep the row busy, `unknown` or another
+  boot id makes the row outcome unknown. A status reply for an unresolved entry is ignored (the
+  guard), except the reconciliation GET above.
 - **Restore of terminal entries.** A terminal entry sets the row's status and message, then
   `persistStoredUploads()` saves it under the active user and corpus key, and only then the entry
   is deleted.
 - Rejected: writing late replies into the saved row (the reverted F3); an ingest-runs column keyed
-  by attempt (schema change for a frontend gap); a 409 for any repeated id (pre-flight 3), replaced
-  by the idempotent POST. Accepted: a page reload forgets the map; rows restored after a reload
-  show idle, as today.
+  by attempt; a 409 for any repeated id (pre-flight 3); unbounded retries (pre-flight 4, replaced
+  by the 10-minute cap and the boot id); a persistent attempt table (the bounded in-memory map is
+  enough for the stated worst case). Accepted: a page reload forgets the map; rows restored after
+  a reload show idle, as today; after a restart or 10 minutes of ambiguity the user sees outcome
+  unknown and may extract again.
 - Tests:
-  - Backend, new `extraction-attempts.test.js` (fake interpreter):
-    - the `202` and both events carry the submitted `attempt_id`; an invalid id and a non-string
-      (number, array) answer 400 before enqueue;
+  - Backend, new `extraction-attempts.test.js` (fake interpreter; cap and window injectable):
+    - the `202`, the status reply, `/api/auth/me` and both events carry the expected `boot_id`
+      and `attempt_id`; an invalid id and a non-string (number, array) answer 400 before enqueue;
     - idempotency: a second POST with the same id, corpus and file answers `202` with the current
       state (`queued`, then `running`, then `failed`) and the fake interpreter records exactly one
       run; the same id with another file answers 409 and starts nothing; the same id from a second
       user is a separate attempt;
-    - eviction (cap set to 3 for the test): with three `running` attempts a fourth answers 429 and
-      starts nothing; after one finishes, a new attempt evicts the terminal entry, never a running
-      one, and the running ones still answer their state;
+    - a replay skips the filesystem: after the first run, the staged upload and its page directory
+      are deleted; the replay still answers `202` with the stored state (no 404), and a new id for
+      the same file answers today's 404; a replay after the caller lost write access answers 403
+      (authorization runs first);
+    - cap pressure (cap 3, controller ruling, pre-flight 5): attempt 1 is submitted and its reply
+      discarded by the test; it runs to `failed`; attempts 2 and 3 are `running`; a fourth new id
+      answers 429 and starts nothing; replaying attempt 1's id answers `202 { state: 'failed' }`
+      with no second enqueue; with the clock past `endedAt + 1 h`, a new id evicts attempt 1's entry
+      and is accepted, while the running entries stay;
     - the status endpoint answers `queued` → `running` → `failed` for a zero-yield run, and
       `unknown` for another user's id and for an unknown id;
     - with two members of the corpus connected to the log socket, only the initiator's socket
       receives the attempt-bearing frames, without `user_id`.
-  - Frontend, `seed-upload.spec.ts` (routed API, two corpora):
+  - Frontend, `seed-upload.spec.ts` (routed API, two corpora; `page.clock` for time):
     - Extract in A with the POST held; switch to B; release the reply (`202`); back in A the row
       shows `extracting`, **Extract** is disabled, and one run was started (on `5260a9e`: idle row,
       a second click sends a second POST);
-    - Extract in A with the POST held; switch to B and back to A while it is still held: the row
-      is busy, no status request is sent; the POST is then released and the row follows it;
-    - a status GET answering `unknown` while the original POST is still held (not yet enqueued):
-      the row stays busy and **Extract** disabled; the POST is then released and the row follows
-      it;
-    - the POST aborted at the network level, and a 502 after the server accepted the run: the
-      client retries with the same attempt id, the routed server answers the current state, the
-      row stays busy, and one run exists;
-    - POST held, log reconnect while held, `done` dropped, then the `202` released: exactly one
-      status request follows the `202`, and its `failed` reply shows `Extraction failed`;
-    - a reconnect: the status request is sent only after the routed socket has opened;
+    - Extract in A with the POST held; switch to B and back to A, and a log reconnect, while it is
+      still held: the row is busy and **no status GET is sent**; the POST is released, one GET
+      follows the `202`, and its `failed` reply shows `Extraction failed`;
+    - the unknown guard, exercised directly through the existing dev-only test hook pattern
+      (`window.__dtRefresh`, `App.svelte:4787`; a sibling `window.__dtExtraction.applyStatus`):
+      a status reply for an unresolved entry changes nothing; for a resolved one, `unknown` gives
+      outcome unknown;
+    - ambiguous failures: an aborted POST, a 408 and a 502 are each retried with the same attempt
+      id; the routed server answers the current state; one run exists;
+    - a retry scheduled after an aborted POST is cancelled by a `done` event for the attempt and,
+      separately, by sign-out: no further POST is sent;
+    - a retry answered with another `boot_id`: no more POSTs, the row shows outcome unknown and
+      **Extract** is enabled; likewise after 10 minutes of aborted POSTs (clock advanced);
+    - a 403 on a retry after an aborted POST: one status GET follows; `running` keeps the row busy,
+      `unknown` gives outcome unknown;
     - a status reply held until after the `done` event, and a `done` before its `202`: the row
       keeps the terminal state;
     - with A's `done` missed, returning to A calls the status endpoint once and shows
-      `Extraction failed` for `failed`, an idle row for `unknown` (attempt already resolved);
+      `Extraction failed` for `failed`, outcome unknown for `unknown`;
     - a terminal state restored in A is in A's `localStorage` key afterwards; B's key is byte-equal
       before and after everything A's attempt does;
     - attempt 1 failed, attempt 2 running: anything carrying attempt 1's id leaves the row as
@@ -642,18 +674,28 @@ decision; details: controller ruling (pre-flight 1); stop signal and paging: con
   to refresh has one phase). An upstream level has one phase. For one level:
   - downstream: parents without `referenced_works` are refreshed with
     `fetch_work_details_batch` (≤ 100 ids each, links on), replacing the per-work
-    `fetch_work_by_openalex_id` (`keyword_search.py:375-379`); then the deduped union of all
-    parents' candidate ids, minus ids this crawl already holds with the needed fields, is fetched
-    in batches of ≤ 100 (links on when `level + 1 < max_depth`). Ranking reads `cited_by_count` or
-    `publication_date` from those rows; the separate ranking requests (`_rank_candidate_ids`'s
-    `select=id,cited_by_count,publication_date`) go away for the crawl;
+    `fetch_work_by_openalex_id` (`keyword_search.py:375-379`). Then, payload kept light
+    (controller ruling, pre-flight 5; no measurement needed):
+    - **rank phase**, only for parents with more candidates than `max_related`: the deduped union
+      of their candidate ids is ranked with today's light request
+      (`select=id,cited_by_count,publication_date`, as `_rank_candidate_ids` does,
+      `keyword_search.py:224-278`), batched up to 100 ids per request (`per-page` = batch length),
+      and each such parent keeps its top `max_related` ids by today's rule;
+    - **detail phase**: full details only for the deduped union of the kept ids of oversized
+      parents and all candidate ids of parents at or under `max_related`, minus ids this crawl
+      already holds with the needed fields; batched up to 100 ids (links on when
+      `level + 1 < max_depth`). No full details are fetched for candidates that ranking drops.
+    So a downstream level runs refresh → rank → detail, each phase waiting for the one before
+    (a phase with nothing to do is skipped);
   - upstream: one citing fetch per parent through `_fetch_upstream_candidates`
     (`keyword_search.py:318-354`), which keeps its wrapper behaviour (controller ruling,
     pre-flight 4): `citing_works_url`, the requested `sort`, `max_citations = max_related` (or 100),
-    `raise_on_quota=True`, plus `include_links` when `level + 1 < max_depth`. It now returns the
-    rows as well as the ids, deduplicated by normalized OpenAlex id (first row wins), as
-    `_extract_openalex_ids` + `dict.fromkeys` do today. Those rows are the details, so no detail
-    request follows.
+    `raise_on_quota=True`, plus `include_links` when `level + 1 < max_depth`. Its return shape is
+    unchanged by default (controller ruling, pre-flight 5): a list of ids, which
+    `_collect_candidate_ids` (`:378`) and so `seed_expand.py` (`:146`) consume as today. The crawl
+    opts in with `with_rows=True` and gets `(ids, rows)`, the rows deduplicated by normalized
+    OpenAlex id (first row wins), as `_extract_openalex_ids` + `dict.fromkeys` do today. Those rows
+    are the details, so no detail request follows.
   - **Ordinary batch failures** (controller ruling, pre-flight 4): a detail or refresh batch that
     fails without a quota error (network error, 5xx after retries, a refused redirect) leaves that
     batch's ids without rows, as `fetch_referenced_work_details` does today (incomplete, listed in
@@ -709,22 +751,25 @@ decision; details: controller ruling (pre-flight 1); stop signal and paging: con
 - **Credits (completed runs).** Every request is a pure filter request, 1 credit
   (`dl_lit/keyword_search.py:191-194`). For the same input and the same OpenAlex answers, the
   crawl makes no more requests than today: per level, downstream `ceil(refreshed / 100) +
-  ceil(unique candidates / 100)` against today's per-parent refresh, ranking and detail requests;
+  ceil(ranked ids / 100) + ceil(detail ids / 100)` against today's per-parent refresh, ranking
+  (batches of 50) and detail requests;
   upstream one citing list (and its pages) per parent, as today, and no detail requests.
 - `_collect_candidate_ids`, `_rank_candidate_ids` and `seed_expand.py` stay as they are (seed
   expansion handles one seed per call).
 - User-visible: the same expanded works and counts, in a deterministic order. A 200-seed depth-1
-  downstream expansion makes a few batched requests (`ceil(refreshed / 100)` then
-  `ceil(unique candidates / 100)`) instead of 400+ sequential ones. A 200-seed depth-1 upstream
+  downstream expansion makes a few batched requests (refresh, rank, detail; each
+  `ceil(ids / 100)`) instead of 400+ sequential ones. A 200-seed depth-1 upstream
   expansion still makes one citing request per seed (200), now up to 8 at a time instead of one
   at a time, and no detail requests (controller ruling, pre-flight 4: example corrected).
 - Tests, new `dl_lit_project/tests/test_keyword_expansion_batching.py` (the session's `get`
   replaced by a recorder that answers from a dict of fake works and honours `per-page`):
   - downstream, depth 1, three parents with 60 referenced ids each (150 unique),
-    `max_related=30`: 2 detail requests (on `5260a9e`: 9), each with `per-page` equal to its id
-    count, no id in two requests, and each parent keeps the 30 ids, in the order, that
-    `_rank_candidate_ids` gives for the same metrics; a parent with 10 candidates keeps their
-    `referenced_works` order;
+    `max_related=30`: 2 light rank requests (`select=id,cited_by_count,publication_date`) and
+    1 detail request for the kept ids only (at most 90; on `5260a9e`: 9 requests in all), each with
+    `per-page` equal to its id count; no id is in two rank requests or two detail requests; no
+    dropped candidate appears in a detail request; each parent keeps the 30 ids, in the order, that
+    `_rank_candidate_ids` gives for the same metrics; a fourth parent with 10 candidates gets no
+    rank request and keeps its `referenced_works` order;
   - `newest` sort ranks by `publication_date` carried through the mapping;
   - two parents without `referenced_works`: one refresh request (on `5260a9e`: two);
   - upstream, depth 1, two parents: two `cites:` requests, no `openalex_id:` request (on
@@ -749,6 +794,11 @@ decision; details: controller ruling (pre-flight 1); stop signal and paging: con
   - upstream wrapper: the citing request carries the requested `sort` and the `max_related` cap,
     and two citing rows with the same normalized id (`W5` and `https://openalex.org/W5`) yield
     one item;
+  - legacy shape (controller ruling, pre-flight 5): `_fetch_upstream_candidates` without
+    `with_rows` returns a plain list of ids; `_collect_candidate_ids(..., direction='upstream')`
+    returns `([], ids)` as today; the existing `test_openalex_partial.py` seed-expansion quota and
+    partial cases (`test_seed_expand_upstream_quota_passes_through_collect_for_direction`,
+    `test_seed_expand_detail_fetch_stops_on_quota`) pass unchanged;
   - a worker held inside the limiter (a fake `wait_if_needed` that blocks on an event) while
     another request raises quota: once released, the held worker makes no `http.get` call and
     raises `OpenAlexRateLimitExceeded`; the event was set by the failing worker before the crawl
@@ -944,14 +994,18 @@ id to the extraction route that Task 3 changes). Tasks 5 and 6 both edit
   and the deepest existing ancestor strictly inside the root, before any child starts; the sidecar
   read only as a regular file; the Python walk skips symlinks; `corpora/` never reused as legacy;
   every success path counts corpus-scoped rows.
-- D8: the POST is idempotent per `(user, attemptId)` and the lookup-and-insert is one synchronous
-  step before enqueue; active entries are never evicted, and a full cap of active entries refuses
-  before enqueue; an unresolved attempt stays busy, `unknown` never resolves it, and ambiguous
-  failures retry with the same id; attempt frames reach only the initiator; no adoption of foreign
+- D8: the POST is idempotent per `(user, attemptId)`; authorization runs on every request and a
+  replay is answered before new-run filesystem checks; the capacity check, insert and enqueue are
+  one synchronous step; only expired terminal entries (1 h replay window) are evicted, else 429;
+  ambiguous failures retry with the same id for at most 10 minutes, and a changed `boot_id` or the
+  limit gives outcome unknown; a later 4xx is reconciled through the GET; scheduled retries recheck
+  session and attempt; attempt frames reach only the initiator; no adoption of foreign
   attempts; terminal beats replies; exact corpus match; the reconnect check runs in `onopen`; no
   path writes another corpus's `localStorage`; the status endpoint confirms nothing about others'
   attempts.
-- D9: `per-page` equals the batch length; fields carried through; at most 8 in flight; completed
+- D9: oversized candidate sets get light rank then detail for kept ids only; the legacy
+  `_fetch_upstream_candidates` return shape is unchanged; `per-page` equals the batch length;
+  fields carried through; at most 8 in flight; completed
   futures inspected before each refill; the stop event set by the failing worker and checked
   before every page, every retry and after every limiter wait;
   no submission after a quota error; phase 8's citing URL and redirect rules on the new path.
@@ -1065,3 +1119,19 @@ id to the extraction route that Task 3 changes). Tasks 5 and 6 both edit
   `raise_on_quota=True` and normalized-id dedup; a non-quota batch failure leaves that batch
   incomplete while the crawl continues; the 200-seed example distinguishes downstream from
   upstream, and the refresh-to-detail wait is documented.
+- **D8, ruling (pre-flight 5):** terminal entries are kept for `REPLAY_WINDOW = 1 h`; eviction
+  removes only expired terminal entries; a cap full of active or unexpired entries answers 429
+  before enqueue. The client retries an ambiguous submission (no status, 408, 500, 502, 503, 504)
+  with the same id for at most 10 minutes; every POST/GET reply carries a per-process `boot_id`,
+  and a changed boot id or the 10-minute limit ends retries with "Outcome unknown — check the seed
+  list" and **Extract** re-enabled. Authorization runs on every request; a replay is answered from
+  the map before any new-run filesystem check. A later 4xx after an ambiguous submission is
+  reconciled through the caller-scoped GET, else outcome unknown. Scheduled retries recheck the
+  session and the current attempt before sending; a `done` event or sign-out cancels them. The
+  unreachable frontend test is dropped; the unknown guard is tested directly; a cap-pressure test
+  replays a completed attempt whose first reply was lost (no second enqueue).
+- **D9, ruling (pre-flight 5):** `_fetch_upstream_candidates` keeps its return shape by default
+  and the crawl opts in to rows (`with_rows=True`), with the legacy seed-expansion path pinned by
+  the existing harness. Oversized candidate sets keep today's light rank-then-detail (light rank
+  request, full detail only for kept ids); one-pass full detail only when candidates ≤
+  `max_related`; both batched up to 100 ids.
