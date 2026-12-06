@@ -801,7 +801,8 @@ def test_a_deferred_enrich_releases_its_unstarted_rows_and_the_continuation_clai
         return int(entry["id"]), None, {"status": "no_match"}
 
     monkeypatch.setattr(daemon, "_enrich_single", enrich_single)
-    monkeypatch.setattr(daemon, "_attempt_raw_download", lambda entry: (False, {}))
+    # The raw-download fallback finds nothing: the real downloader is never reached.
+    monkeypatch.setitem(type(daemon).do_enrich.__globals__, "download_ref", lambda *a, **k: (None, "", []))
     monkeypatch.setattr(daemon, "_has_pending_corpus_download_jobs", lambda: True)
 
     result = daemon.do_enrich(corpus, 4, 2, {})
@@ -1197,7 +1198,8 @@ def test_a_failed_release_enqueues_no_empty_continuation(tmp_path, monkeypatch):
         daemon.db.conn.execute("INSERT INTO corpus_works (corpus_id, work_id) VALUES (5, ?)", (wid,))
     daemon.db.conn.commit()
     monkeypatch.setattr(daemon, "_enrich_single", lambda entry, *a: (int(entry["id"]), None, {"status": "no_match"}))
-    monkeypatch.setattr(daemon, "_attempt_raw_download", lambda entry: (False, {}))
+    # The raw-download fallback finds nothing: the real downloader is never reached.
+    monkeypatch.setitem(type(daemon).do_enrich.__globals__, "download_ref", lambda *a, **k: (None, "", []))
     monkeypatch.setattr(daemon, "_has_pending_corpus_download_jobs", lambda: True)
 
     def locked(ids_, by):

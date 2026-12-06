@@ -366,7 +366,8 @@ def test_worker_raw_download_failure_reports_the_refs_failure_fields(tmp_path, m
     daemon = _worker_daemon(monkeypatch, tmp_path, _Failing())
     wid = _insert_work(daemon.db, "Raw", year=2020)
 
-    ok, info = daemon._attempt_raw_download(_claimed(daemon, wid, phase="enrich"))
+    entry = _claimed(daemon, wid, phase="enrich")
+    ok, info = daemon._record_raw_download(wid, daemon._raw_download_fetch(entry))
 
     assert not ok
     assert (info["failure_category"], info["failure_detail"]) == ("source_exhausted", "nothing found")

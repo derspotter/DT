@@ -72,10 +72,10 @@ import signal
 import secrets
 import random
 import socket
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from contextlib import contextmanager
 from datetime import datetime
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from pathlib import Path
 
 from dl_lit.db_manager import CLAIM_LOST, DatabaseManager
@@ -1185,31 +1185,26 @@ class PipelineDaemon:
         status = (last_diag or {}).get("status") or "no_match"
         return int(entry["id"]), None, {"status": status, "attempts": attempt + 1, "diagnostics": last_diag}
 
-    def _attempt_raw_download(self, entry: dict) -> tuple[bool, dict]:
-        """Raw-download fallback for an item whose enrichment failed; tracked under its metadata claim."""
-        pending_work_id = int(entry["id"])
-        with self._item_running("enrich", pending_work_id):
-            ref = {
-                "title": entry.get("title"),
-                "authors": entry.get("authors") or [],
-                "doi": entry.get("doi"),
-                "type": entry.get("type") or "",
-                "year": entry.get("year"),
-                "open_access_url": entry.get("url"),
-                "url": entry.get("url"),
-                "openalex_json": None,
-            }
-            try:
-                return self._raw_download_and_record(pending_work_id, ref)
-            finally:
-                # The staged file goes on every outcome; a published PDF is a separate hard link.
-                staged = ref.get("downloaded_file")
-                if is_staged_path(staged):
-                    discard_download(staged)
+    def _raw_download_fetch(self, entry: dict) -> dict:
+        """Network half of the raw-download fallback (a pool thread; no DB access).
 
-    def _raw_download_and_record(self, pending_work_id: int, ref: dict) -> tuple[bool, dict]:
+        Returns ``{"pending_work_id", "download_result", "checksum", "downloaded_file"}`` with a
+        staged file the caller must record or discard, or a ``raw_download_failed`` payload.
+        """
+        pending_work_id = int(entry["id"])
+        ref = {
+            "title": entry.get("title"),
+            "authors": entry.get("authors") or [],
+            "doi": entry.get("doi"),
+            "type": entry.get("type") or "",
+            "year": entry.get("year"),
+            "open_access_url": entry.get("url"),
+            "url": entry.get("url"),
+            "openalex_json": None,
+        }
+
         def failure(category, detail):
-            return False, {
+            return {
                 "pending_work_id": pending_work_id,
                 "action": "raw_download_failed",
                 "failure_category": category,
@@ -1231,26 +1226,52 @@ class PipelineDaemon:
             # A staged request must come back staged: anything else bypasses the exclusive publish.
             log(f"Work {pending_work_id}: the raw downloader returned an unstaged file ({fp}); not recorded.")
             return failure("unstaged_download", f"unstaged file {fp}")
-        ref["downloaded_file"] = fp  # what the caller's finally discards
-        with self.db_lock:
-            downloaded_id, move_error = self.db.mark_raw_work_downloaded(
-                pending_work_id,
-                download_result,
-                fp,
-                checksum,
-                download_result.get("download_source", "unknown"),
-                claimed_by=self.worker_id,
-                part_path=fp,
-            )
+        return {
+            "pending_work_id": pending_work_id,
+            "download_result": download_result,
+            "checksum": checksum,
+            "downloaded_file": fp,
+        }
+
+    @staticmethod
+    def _discard_fetched(fetched) -> None:
+        """Remove a fetch's staged file; a published PDF is a separate hard link."""
+        staged = (fetched or {}).get("downloaded_file")
+        if is_staged_path(staged):
+            discard_download(staged)
+
+    def _record_raw_download(self, pending_work_id: int, fetched: dict) -> tuple[bool, dict]:
+        """DB half of the raw-download fallback (the main thread); the staged file goes on every outcome."""
+        if not (fetched or {}).get("downloaded_file"):
+            return False, fetched  # the fetch's failure payload
+        download_result = fetched["download_result"]
+        fp = fetched["downloaded_file"]
+        try:
+            with self.db_lock:
+                downloaded_id, move_error = self.db.mark_raw_work_downloaded(
+                    pending_work_id,
+                    download_result,
+                    fp,
+                    fetched["checksum"],
+                    download_result.get("download_source", "unknown"),
+                    claimed_by=self.worker_id,
+                    part_path=fp,
+                )
+        finally:
+            self._discard_fetched(fetched)
 
         if move_error == CLAIM_LOST:
             self._enrich_claim_lost(pending_work_id)
             return False, {"pending_work_id": pending_work_id, "action": CLAIM_LOST}
         if downloaded_id is None:
             # Success is the returned row id: an error text can be empty.
-            if move_error == "checksum_unavailable":
-                return failure("checksum_unavailable", move_error)
-            return failure("move_to_downloaded_failed", move_error or "move_to_downloaded_failed")
+            category = "checksum_unavailable" if move_error == "checksum_unavailable" else "move_to_downloaded_failed"
+            return False, {
+                "pending_work_id": pending_work_id,
+                "action": "raw_download_failed",
+                "failure_category": category,
+                "failure_detail": move_error or "move_to_downloaded_failed",
+            }
 
         return True, {
             "pending_work_id": pending_work_id,
@@ -1259,6 +1280,33 @@ class PipelineDaemon:
             "source": download_result.get("download_source", "unknown"),
             "route": download_result.get("download_route"),
         }
+
+    def _discard_future_fetch(self, future) -> None:
+        """Wait for a pool task whose result is not recorded and discard its staged file."""
+        try:
+            fetched = future.result()[3]
+        except Exception:
+            return  # no fetch result: nothing was staged for the caller
+        self._discard_fetched(fetched)
+
+    def _enrich_then_fetch(self, entry, *args):
+        """Pool task (D10): the enrichment lookup, then on no match the raw-download fetch. No DB access.
+
+        Each runs in its own, sequential ``_item_running`` context; ``ItemsLatched`` from either
+        reaches the main loop through the future. Returns ``(enriched, enrich_meta, error, fetched)``.
+        """
+        error = None
+        try:
+            _, enriched, enrich_meta = self._tracked_enrich(entry, *args)
+        except ItemsLatched:
+            raise
+        except Exception as exc:
+            enriched, enrich_meta, error = None, {"status": "api_error"}, str(exc)
+        fetched = None
+        if not enriched:
+            with self._item_running("enrich", int(entry["id"])):
+                fetched = self._raw_download_fetch(entry)
+        return enriched, enrich_meta, error, fetched
 
     def _enrich_claim_lost(self, work_id: int) -> None:
         log(f"Work {work_id}: enrich claim lost before its result was written; result discarded.")
@@ -1321,140 +1369,160 @@ class PipelineDaemon:
         max_rel = expansion.get("maxRelated", 30)
         _note_expansion_disabled(fetch_refs, fetch_cites)
 
-        wave_size_cfg = env_int("RAG_FEEDER_ENRICH_WAVE_SIZE", 2, minimum=1)
-        wave_size = max(1, min(len(to_process), max(1, min(workers, 32)), wave_size_cfg))
-        remaining_entries = list(to_process)
+        # Items in flight (D10): one pool, refilled as items complete. Pool threads do network
+        # work only (_enrich_then_fetch); every DB access below runs on this thread.
+        in_flight_cfg = env_int("RAG_FEEDER_ENRICH_WAVE_SIZE", 2, minimum=1)
+        in_flight = max(1, min(len(to_process), workers, 32, in_flight_cfg))
+        unstarted = deque(to_process)
         deferred_reason = None
         remaining_ids = []
 
         latched = False
-        while remaining_entries:
-            batch_entries = remaining_entries[:wave_size]
-            remaining_entries = remaining_entries[wave_size:]
+        with ThreadPoolExecutor(max_workers=in_flight) as executor:
+            futures = {}
 
-            with ThreadPoolExecutor(max_workers=min(len(batch_entries), workers, 32)) as executor:
-                futures = {
-                    executor.submit(self._tracked_enrich, e, fetch_refs, fetch_cites, max_cites, rel_down, rel_up, max_rel): e
-                    for e in batch_entries
-                }
-                for future in as_completed(futures):
-                    entry = futures[future]
-                    pending_work_id = int(entry["id"])
-                    if latched or self._items_latched:
-                        # A watchdog won: leave the batch. No further result is written; the
-                        # rows keep their claims for start-up recovery, and the exit follows.
-                        latched = True
-                        continue
-                    processed += 1
-                    try:
-                        _, enriched, enrich_meta = future.result()
-                    except ItemsLatched:
-                        latched = True  # never started: its claim stays for start-up recovery
-                        continue
-                    except Exception as exc:
-                        enriched, enrich_meta = None, {"status": "api_error"}
-                        errors.append(str(exc))
+            def submit_next():
+                entry = unstarted.popleft()
+                futures[executor.submit(
+                    self._enrich_then_fetch, entry, fetch_refs, fetch_cites, max_cites, rel_down, rel_up, max_rel
+                )] = entry
 
-                    if not enriched:
-                        try:
-                            raw_downloaded, raw_download_result = self._attempt_raw_download(entry)
-                        except ItemsLatched:
+            # The first in_flight items start without a yield check, as the first wave did.
+            while unstarted and len(futures) < in_flight:
+                submit_next()
+            try:
+                while futures:
+                    done, _ = wait(futures, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        entry = futures.pop(future)
+                        pending_work_id = int(entry["id"])
+                        if latched or self._items_latched:
+                            # A watchdog won: leave the batch. No further result is written; the
+                            # rows keep their claims for start-up recovery, and the exit follows.
                             latched = True
+                            self._discard_future_fetch(future)
                             continue
-                        if raw_downloaded:
-                            results.append(raw_download_result)
+                        processed += 1
+                        try:
+                            enriched, enrich_meta, enrich_error, fetched = future.result()
+                        except ItemsLatched:
+                            latched = True  # never started: its claim stays for start-up recovery
                             continue
-                        if (raw_download_result or {}).get("action") == CLAIM_LOST:
-                            skipped += 1  # _attempt_raw_download logged the claim-lost line
-                            results.append(raw_download_result)
-                            continue
-                        reason = "Metadata fetch failed"
-                        if (raw_download_result or {}).get("failure_category") == "checksum_unavailable":
-                            reason = "checksum_unavailable"
-                        moved_id, err = self.db.mark_metadata_failed(pending_work_id, reason, claimed_by=self.worker_id)
-                        if err == CLAIM_LOST:
-                            claim_lost(pending_work_id)
-                            continue
-                        failed += 1
-                        if moved_id is None:
-                            errors.append(f"Work {pending_work_id}: could not mark metadata failed: {err or 'no row'}")
-                        result_payload = {"pending_work_id": pending_work_id, "action": "failed_enrichment"}
-                        if raw_download_result:
-                            result_payload["raw_download"] = raw_download_result
-                        results.append(result_payload)
-                        continue
+                        except Exception as exc:
+                            enriched, enrich_meta, enrich_error, fetched = None, {"status": "api_error"}, str(exc), None
+                        if enrich_error:
+                            errors.append(enrich_error)
 
-                    wid, err = self.db.apply_enriched_metadata(pending_work_id, enriched, claimed_by=self.worker_id)
-                    if err == CLAIM_LOST:
-                        claim_lost(pending_work_id)
-                        continue
-                    if not wid:
-                        dup = parse_duplicate_merge_marker(err)
-                        if dup:
-                            duplicates_merged += 1
-                            canonical_table = dup.get("table") or ""
-                            canonical_id_raw = dup.get("id") or ""
-                            queue_id_raw = dup.get("queue_id") or ""
-                            queued_flag = (dup.get("queued") or "") == "1"
-                            if canonical_table == "works" and queued_flag:
-                                queued += 1
-                            results.append(
-                                {
-                                    "pending_work_id": pending_work_id,
-                                    "action": "duplicate_merged",
-                                    "canonical_table": canonical_table,
-                                    "canonical_id": int(canonical_id_raw) if canonical_id_raw.isdigit() else None,
-                                    "queue_id": int(queue_id_raw) if queue_id_raw.isdigit() else None,
-                                    "queued": queued_flag,
-                                }
-                            )
-                        else:
-                            reset_ok, reset_err = self.db.reset_enrich_claim(
-                                pending_work_id, state="pending", error=err or "promotion_failed", selected=0,
-                                claimed_by=self.worker_id,
-                            )
-                            if reset_err == CLAIM_LOST:
+                        if not enriched:
+                            if fetched is None:
+                                raw_downloaded, raw_download_result = False, None
+                            else:
+                                raw_downloaded, raw_download_result = self._record_raw_download(pending_work_id, fetched)
+                            if raw_downloaded:
+                                results.append(raw_download_result)
+                                continue
+                            if (raw_download_result or {}).get("action") == CLAIM_LOST:
+                                skipped += 1  # _record_raw_download logged the claim-lost line
+                                results.append(raw_download_result)
+                                continue
+                            reason = "Metadata fetch failed"
+                            if (raw_download_result or {}).get("failure_category") == "checksum_unavailable":
+                                reason = "checksum_unavailable"
+                            moved_id, err = self.db.mark_metadata_failed(pending_work_id, reason, claimed_by=self.worker_id)
+                            if err == CLAIM_LOST:
                                 claim_lost(pending_work_id)
                                 continue
                             failed += 1
-                            errors.append(err or f"Promotion failed for pending work {pending_work_id}")
-                            if reset_ok is not True:
-                                # The row keeps its claim until the lease ends: say why (F2).
-                                reset_msg = f"Work {pending_work_id}: could not reset the enrich claim: {reset_err or 'no row'}"
-                                log(reset_msg)
-                                errors.append(reset_msg)
-                            results.append({"pending_work_id": pending_work_id, "action": "promotion_failed", "error": err})
+                            if moved_id is None:
+                                errors.append(f"Work {pending_work_id}: could not mark metadata failed: {err or 'no row'}")
+                            result_payload = {"pending_work_id": pending_work_id, "action": "failed_enrichment"}
+                            if raw_download_result:
+                                result_payload["raw_download"] = raw_download_result
+                            results.append(result_payload)
+                            continue
+
+                        wid, err = self.db.apply_enriched_metadata(pending_work_id, enriched, claimed_by=self.worker_id)
+                        if err == CLAIM_LOST:
+                            claim_lost(pending_work_id)
+                            continue
+                        if not wid:
+                            dup = parse_duplicate_merge_marker(err)
+                            if dup:
+                                duplicates_merged += 1
+                                canonical_table = dup.get("table") or ""
+                                canonical_id_raw = dup.get("id") or ""
+                                queue_id_raw = dup.get("queue_id") or ""
+                                queued_flag = (dup.get("queued") or "") == "1"
+                                if canonical_table == "works" and queued_flag:
+                                    queued += 1
+                                results.append(
+                                    {
+                                        "pending_work_id": pending_work_id,
+                                        "action": "duplicate_merged",
+                                        "canonical_table": canonical_table,
+                                        "canonical_id": int(canonical_id_raw) if canonical_id_raw.isdigit() else None,
+                                        "queue_id": int(queue_id_raw) if queue_id_raw.isdigit() else None,
+                                        "queued": queued_flag,
+                                    }
+                                )
+                            else:
+                                reset_ok, reset_err = self.db.reset_enrich_claim(
+                                    pending_work_id, state="pending", error=err or "promotion_failed", selected=0,
+                                    claimed_by=self.worker_id,
+                                )
+                                if reset_err == CLAIM_LOST:
+                                    claim_lost(pending_work_id)
+                                    continue
+                                failed += 1
+                                errors.append(err or f"Promotion failed for pending work {pending_work_id}")
+                                if reset_ok is not True:
+                                    # The row keeps its claim until the lease ends: say why (F2).
+                                    reset_msg = f"Work {pending_work_id}: could not reset the enrich claim: {reset_err or 'no row'}"
+                                    log(reset_msg)
+                                    errors.append(reset_msg)
+                                results.append({"pending_work_id": pending_work_id, "action": "promotion_failed", "error": err})
+                            continue
+
+                        promoted += 1
+                        qid, qerr = self.db.enqueue_for_download(int(wid))
+                        if qid:
+                            queued += 1
+                            results.append({"pending_work_id": pending_work_id, "work_id": int(wid), "queue_id": int(qid), "action": "queued"})
+                        else:
+                            results.append({"pending_work_id": pending_work_id, "work_id": int(wid), "action": "enqueue_skipped"})
+
+                    if latched or self._items_latched:
+                        latched = True  # a watchdog won: nothing more starts, the exit follows
                         continue
+                    if deferred_reason is None and unstarted:
+                        # Yields are checked before each refill, at most once per completion.
+                        if self._has_pending_corpus_download_jobs():
+                            deferred_reason = "pending_download"
+                        elif corpus_id is None and self._has_pending_interactive_jobs():
+                            deferred_reason = "interactive_backlog"
+                    if deferred_reason is None:
+                        while unstarted and len(futures) < in_flight:
+                            submit_next()
+            finally:
+                # Only after an error escaped the loop: the in-flight fetches' staged files go too.
+                for future in list(futures):
+                    self._discard_future_fetch(future)
 
-                    promoted += 1
-                    qid, qerr = self.db.enqueue_for_download(int(wid))
-                    if qid:
-                        queued += 1
-                        results.append({"pending_work_id": pending_work_id, "work_id": int(wid), "queue_id": int(qid), "action": "queued"})
-                    else:
-                        results.append({"pending_work_id": pending_work_id, "work_id": int(wid), "action": "enqueue_skipped"})
-
-            if latched:
-                break  # a watchdog won: leave the batch, the exit follows
-            if remaining_entries and self._has_pending_corpus_download_jobs():
-                deferred_reason = "pending_download"
-                remaining_ids = [int(entry["id"]) for entry in remaining_entries]
-                # Unstarted rows go back now, so the continuation job can claim them at once.
-                if not self._release_deferred_enrich_rows(remaining_ids):
-                    remaining_ids = []  # still claimed: no continuation, the lease hands them back
+        if latched:
+            deferred_reason = None  # the unstarted rows keep their claims for start-up recovery
+        elif deferred_reason:
+            remaining_ids = [int(entry["id"]) for entry in unstarted]
+            # Unstarted rows go back now, so the continuation job can claim them at once.
+            if not self._release_deferred_enrich_rows(remaining_ids):
+                remaining_ids = []  # still claimed: no continuation, the lease hands them back
+            if deferred_reason == "pending_download":
                 log(
                     f"Yielding enrich batch after {processed} item(s); {len(remaining_ids)} pending work row(s) remain and a corpus download job is pending."
                 )
-                break
-            if corpus_id is None and remaining_entries and self._has_pending_interactive_jobs():
-                deferred_reason = "interactive_backlog"
-                remaining_ids = [int(entry["id"]) for entry in remaining_entries]
-                if not self._release_deferred_enrich_rows(remaining_ids):
-                    remaining_ids = []  # still claimed: no continuation, the lease hands them back
+            else:
                 log(
                     f"Yielding global enrich batch after {processed} item(s); {len(remaining_ids)} pending work row(s) remain and an interactive corpus job is waiting."
                 )
-                break
 
         return {
             "processed": processed,

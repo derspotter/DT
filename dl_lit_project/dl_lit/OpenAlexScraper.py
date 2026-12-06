@@ -1294,8 +1294,8 @@ def process_single_reference(
         else:
             print(f"DOI search failed or no results, proceeding with regular search")
     
-    # If no DOI or DOI search failed, use the primary title-based fallback chain:
-    # Semantic Scholar title match -> Crossref -> optional OpenAlex.
+    # If no DOI or DOI search failed, use the title-based chain:
+    # Crossref -> optional OpenAlex -> Semantic Scholar title match.
     if not title:
         print(f"Skipping reference due to missing title: {ref.get('id', 'Unknown ID')}")
         diagnostics["status"] = "invalid_input"
@@ -1305,38 +1305,6 @@ def process_single_reference(
 
     ref_authors, ref_editors = get_authors_and_editors(ref)
     ref_year = ref.get('year')
-
-    diagnostics["attempted_steps"].append("s2_match")
-    s2_results = searcher.search_semantic_scholar_match(title)
-    if not s2_results.get("success") and str(s2_results.get("error") or "") not in non_api_errors:
-        _record_api_error("s2_match", s2_results)
-    if s2_results.get('success') and s2_results.get('results'):
-        s2_unique_results = []
-        for result in s2_results['results']:
-            result_id = result.get('id')
-            if not result_id:
-                continue
-            result['first_found_in_step'] = -1
-            s2_unique_results.append(result)
-        best_s2_result = _select_best_result(s2_unique_results, ref, ref_authors, ref_editors, ref_year)
-        if best_s2_result is not None:
-            final_enrichment = _build_enrichment_payload(ref, best_s2_result)
-            final_enrichment = _fetch_related_works(
-                final_enrichment,
-                best_s2_result,
-                searcher,
-                rate_limiter,
-                fetch_references,
-                fetch_citations,
-                max_citations,
-                related_depth_upstream=related_depth_upstream,
-                related_depth=related_depth,
-                max_related_per_reference=max_related_per_reference,
-            )
-            diagnostics["status"] = "matched"
-            if return_diagnostics:
-                return final_enrichment, diagnostics
-            return final_enrichment
 
     regular_steps = [8]
     if searcher.enable_openalex_fallback:
@@ -1396,6 +1364,39 @@ def process_single_reference(
             final_enrichment = _fetch_related_works(
                 final_enrichment,
                 best_result,
+                searcher,
+                rate_limiter,
+                fetch_references,
+                fetch_citations,
+                max_citations,
+                related_depth_upstream=related_depth_upstream,
+                related_depth=related_depth,
+                max_related_per_reference=max_related_per_reference,
+            )
+            diagnostics["status"] = "matched"
+            if return_diagnostics:
+                return final_enrichment, diagnostics
+            return final_enrichment
+
+    # Semantic Scholar is the fallback: only when Crossref/OpenAlex found no match (PY-28).
+    diagnostics["attempted_steps"].append("s2_match")
+    s2_results = searcher.search_semantic_scholar_match(title)
+    if not s2_results.get("success") and str(s2_results.get("error") or "") not in non_api_errors:
+        _record_api_error("s2_match", s2_results)
+    if s2_results.get('success') and s2_results.get('results'):
+        s2_unique_results = []
+        for result in s2_results['results']:
+            result_id = result.get('id')
+            if not result_id:
+                continue
+            result['first_found_in_step'] = -1
+            s2_unique_results.append(result)
+        best_s2_result = _select_best_result(s2_unique_results, ref, ref_authors, ref_editors, ref_year)
+        if best_s2_result is not None:
+            final_enrichment = _build_enrichment_payload(ref, best_s2_result)
+            final_enrichment = _fetch_related_works(
+                final_enrichment,
+                best_s2_result,
                 searcher,
                 rate_limiter,
                 fetch_references,
