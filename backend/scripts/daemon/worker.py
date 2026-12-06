@@ -72,6 +72,7 @@ import signal
 import secrets
 import random
 import socket
+import traceback
 from collections import Counter, defaultdict, deque
 from contextlib import contextmanager
 from datetime import datetime
@@ -1313,7 +1314,19 @@ class PipelineDaemon:
         fetched = None
         if not enriched:
             with self._item_running("enrich", int(entry["id"])):
-                fetched = self._raw_download_fetch(entry)
+                try:
+                    fetched = self._raw_download_fetch(entry)
+                except ItemsLatched:
+                    raise
+                except Exception as exc:
+                    # The raw download's own failure: the enrich half's outcome above stands.
+                    log(f"Work {int(entry['id'])}: raw-download fetch raised {type(exc).__name__}: {exc}\n{traceback.format_exc()}")
+                    fetched = {
+                        "pending_work_id": int(entry["id"]),
+                        "action": "raw_download_failed",
+                        "failure_category": "fetch_exception",
+                        "failure_detail": f"{type(exc).__name__}: {exc}",
+                    }
         return enriched, enrich_meta, error, fetched
 
     def _enrich_claim_lost(self, work_id: int) -> None:
@@ -1419,6 +1432,7 @@ class PipelineDaemon:
                             except ItemsLatched:
                                 never_started = True  # its claim stays for start-up recovery
                             except Exception as exc:
+                                log(f"Work {pending_work_id}: enrich task raised {type(exc).__name__}: {exc}\n{traceback.format_exc()}")
                                 enriched, enrich_meta, enrich_error = None, {"status": "api_error"}, str(exc)
                         # Checked immediately before the record: once a watchdog won, nothing is
                         # written; the rows keep their claims for start-up recovery, and the exit

@@ -424,6 +424,85 @@ def test_an_empty_enrichment_error_is_still_reported(tmp_path, monkeypatch):
     assert result["errors"] == [""]
 
 
+# --- an exception in the raw-download half (final review, SFH 2) ------------------------------
+
+def _raise_in_fetch(daemon, monkeypatch):
+    def fetch(entry):
+        raise KeyError("downloaded_file")
+
+    monkeypatch.setattr(daemon, "_raw_download_fetch", fetch)
+
+
+def test_a_fetch_half_exception_keeps_the_enrich_outcome_and_records_fetch_exception(tmp_path, monkeypatch):
+    mod, daemon, ids = _setup(monkeypatch, tmp_path, 1, in_flight="1")
+    (wid,) = ids
+    monkeypatch.setattr(daemon, "_enrich_single", lambda entry, *a: (int(entry["id"]), None, {"status": "no_match"}))
+    _raise_in_fetch(daemon, monkeypatch)
+    logged = []
+    mod.patch("log", logged.append)
+
+    enriched, meta, error, fetched = daemon._enrich_then_fetch({"id": wid}, False, False, 0, 0, 0, 0)
+
+    assert (enriched, meta, error) == (None, {"status": "no_match"}, None)
+    assert fetched == {
+        "pending_work_id": wid,
+        "action": "raw_download_failed",
+        "failure_category": "fetch_exception",
+        "failure_detail": "KeyError: 'downloaded_file'",
+    }
+    assert any("Traceback" in line and "KeyError" in line for line in logged)
+
+
+def test_a_fetch_half_exception_is_no_enrichment_error_in_the_batch(tmp_path, monkeypatch):
+    mod, daemon, ids = _setup(monkeypatch, tmp_path, 1, in_flight="1")
+    (wid,) = ids
+    monkeypatch.setattr(daemon, "_enrich_single", lambda entry, *a: (int(entry["id"]), None, {"status": "no_match"}))
+    _raise_in_fetch(daemon, monkeypatch)
+    mod.patch("log", lambda msg: None)
+
+    result = daemon.do_enrich(None, 1, 2, {})
+
+    # The no-match enrichment is recorded as before; the fetch failure is the raw download's.
+    assert result["errors"] == []
+    (entry,) = result["results"]
+    assert entry["action"] == "failed_enrichment"
+    assert entry["raw_download"]["failure_category"] == "fetch_exception"
+    assert entry["raw_download"]["failure_detail"] == "KeyError: 'downloaded_file'"
+
+
+def test_a_fetch_half_exception_keeps_the_enrich_half_error(tmp_path, monkeypatch):
+    mod, daemon, ids = _setup(monkeypatch, tmp_path, 1, in_flight="1")
+    (wid,) = ids
+
+    def enrich_single(entry, *args):
+        raise RuntimeError("openalex down")
+
+    monkeypatch.setattr(daemon, "_enrich_single", enrich_single)
+    _raise_in_fetch(daemon, monkeypatch)
+    mod.patch("log", lambda msg: None)
+
+    enriched, meta, error, fetched = daemon._enrich_then_fetch({"id": wid}, False, False, 0, 0, 0, 0)
+
+    assert (enriched, meta, error) == (None, {"status": "api_error"}, "openalex down")
+    assert fetched["failure_category"] == "fetch_exception"
+
+
+def test_an_escaped_task_exception_logs_its_type_and_traceback(tmp_path, monkeypatch):
+    mod, daemon, ids = _setup(monkeypatch, tmp_path, 1, in_flight="1")
+
+    def boom(entry, *args):
+        raise AttributeError("no such field")
+
+    monkeypatch.setattr(daemon, "_enrich_then_fetch", boom)
+    logged = []
+    mod.patch("log", logged.append)
+
+    result = daemon.do_enrich(None, 1, 2, {})
+
+    assert result["errors"] == ["no such field"]
+    assert any("AttributeError" in line and "Traceback" in line for line in logged)
+
+
 # --- one eduVPN connect per expiry across parallel fallbacks (new_dl) --------------------------
 
 def test_parallel_vpn_checks_run_the_connect_command_once(monkeypatch):
