@@ -329,14 +329,25 @@ test('the refresh limit is clamped to 1..1000; a non-finite or < 1 limit means 1
 test('a refresh against a held write lock returns busy at once, writes nothing and restores busy_timeout', () => {
   const { db, file } = buildDb(50, { refresh: false })
   const other = new Database(file)
+  // db.transaction runs its BEGIN through Statement#run: record the
+  // busy_timeout in force at the moment the batch attempts BEGIN IMMEDIATE.
+  const Statement = Object.getPrototypeOf(db.prepare('SELECT 1'))
+  const originalRun = Statement.run
+  const begins = []
+  Statement.run = function (...args) {
+    if (/^BEGIN IMMEDIATE/i.test(this.source)) begins.push(this.database.pragma('busy_timeout', { simple: true }))
+    return originalRun.apply(this, args)
+  }
   try {
     db.pragma('busy_timeout = 15000')
     other.exec('BEGIN IMMEDIATE')
     expect(refreshWorkSortKeys(db)).toEqual({ updated: 0, busy: true, remaining: true })
+    expect(begins).toEqual([0])
     expect(db.pragma('busy_timeout', { simple: true })).toBe(15000)
     other.exec('ROLLBACK')
     expect(staleCount(db)).toBe(50)
   } finally {
+    Statement.run = originalRun
     other.close()
     db.close()
   }
