@@ -530,7 +530,9 @@ says so and the user decides.
   kept until `endedAt + REPLAY_WINDOW`. Eviction removes only expired terminal entries. The cap is
   1,000 entries; if, after removing expired entries, the map is full of active or unexpired
   entries, a new attempt answers `429 { error: 'Too many extractions in progress', boot_id }` before
-  enqueue (backpressure). So within one process, a replay of any id inside the window finds its
+  enqueue (backpressure). **Per-user limit (controller ruling, Task 4 security review):** one user
+  may hold at most 20 live entries (active or unexpired terminal); past that, that user's new
+  attempt answers 429 before enqueue, so one user cannot exhaust the global cap. So within one process, a replay of any id inside the window finds its
   entry. A restart empties the map (and kills running extractions); the boot id tells the client.
 - **Request order (controller ruling, pre-flight 5).** Authorization runs on every request, replay
   or not: `requireAuthMiddleware`, `bindSubmittedCorpus`, `requireCorpusWriteAccess`, the
