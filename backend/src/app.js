@@ -4660,7 +4660,14 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
     // missing one is simply no candidate, an existing one must pass the check.
     // As a real directory directly under the root, only the name 'corpora'
     // could reach another corpus's pages; that name is never legacy.
-    const legacyDir = baseName === 'corpora' ? null : path.join(BIB_OUTPUT_DIR, baseName);
+    // A stem of '.' or '..' would leave the root, so it is refused before any
+    // filesystem probe.
+    const legacyCandidate = path.join(BIB_OUTPUT_DIR, baseName);
+    if (path.dirname(legacyCandidate) !== path.resolve(BIB_OUTPUT_DIR) && path.dirname(legacyCandidate) !== BIB_OUTPUT_DIR) {
+      console.error(`[/api/extract-bibliography] Artifact path refused: ${legacyCandidate}`);
+      return res.status(404).json({ error: EXTRACTION_UPLOAD_MISSING });
+    }
+    const legacyDir = baseName === 'corpora' ? null : legacyCandidate;
     let legacyPresent = false;
     if (legacyDir) {
       try {
