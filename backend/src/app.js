@@ -2981,8 +2981,30 @@ function spentTokenError() {
   return error;
 }
 
-export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimiter } = {}) {
+// Extraction attempts (FE-73, spec D8): an opaque client id per Extract click.
+const EXTRACTION_ATTEMPT_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+
+export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimiter, extractionAttempts = {} } = {}) {
   const app = express();
+  // One id per process: replies carry it, so a client can tell a restart
+  // (which empties the attempt map and ends running extractions).
+  const bootId = crypto.randomUUID();
+  // userId:attemptId -> { corpusId, filename, state, at, endedAt }. A terminal
+  // entry is kept for the replay window; only expired terminal entries are
+  // evicted, and a map full of live ones answers 429 before enqueue.
+  const {
+    cap: attemptCap = 1000,
+    replayWindowMs: attemptReplayWindowMs = 3_600_000,
+    now: attemptNow = Date.now,
+  } = extractionAttempts;
+  const attempts = new Map();
+  const attemptKey = (user, attemptId) => `${user?.id ?? ''}:${attemptId}`;
+  const evictExpiredAttempts = () => {
+    const now = attemptNow();
+    for (const [key, entry] of attempts) {
+      if (entry.endedAt !== null && now > entry.endedAt + attemptReplayWindowMs) attempts.delete(key);
+    }
+  };
   const signInLimiter = loginLimiter || createLoginLimiter();
   const send = typeof broadcast === 'function' ? broadcast : () => {};
   const sendEvent = typeof broadcastEvent === 'function' ? broadcastEvent : () => {};
@@ -3912,6 +3934,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
     return res.json({
       user: authUserPayload(req.user, req.user.last_corpus_id, authConfig),
       corpora,
+      boot_id: bootId,
     });
   });
 
@@ -4629,6 +4652,15 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
     // substring — that would 400 legitimate names like "paper..v2.pdf".
     const corpusId = req.corpusId;
     const corpusTag = String(corpusId || 'none');
+    // FE-73: an optional attempt id (absent for old clients: no entry), then
+    // a retry's expected boot id, both before any lookup or filesystem work.
+    const { attemptId = null, expectedBootId } = req.body || {};
+    if (attemptId !== null && (typeof attemptId !== 'string' || !EXTRACTION_ATTEMPT_ID_RE.test(attemptId))) {
+      return res.status(400).json({ error: 'Invalid attemptId' });
+    }
+    if (expectedBootId !== undefined && expectedBootId !== bootId) {
+      return res.status(412).json({ error: 'Server restarted', code: 'boot_changed', boot_id: bootId });
+    }
     if (!filename || filename.includes('/') || filename.includes('\\')) {
       return res.status(400).json({ error: 'Invalid filename' });
     }
@@ -4644,6 +4676,17 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
       }
     } catch (error) {
       return sendServerError(req, res, '/api/extract-bibliography', error, 'Failed to start bibliography extraction');
+    }
+    // A known attempt is never enqueued again: a replay answers its current
+    // state before any new-run filesystem check (the upload or its pages may
+    // be gone by now); the same id for another corpus or file is refused.
+    const attemptMapKey = attemptId ? attemptKey(req.user, attemptId) : null;
+    const known = attemptMapKey ? attempts.get(attemptMapKey) : null;
+    if (known) {
+      if (String(known.corpusId) !== String(corpusId) || known.filename !== filename) {
+        return res.status(409).json({ error: 'attemptId already used' });
+      }
+      return res.status(202).json({ attempt_id: attemptId, state: known.state, boot_id: bootId });
     }
     const baseName = path.basename(filename, path.extname(filename)); // stable ingest_source
 
@@ -4711,6 +4754,20 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
       return res.status(404).json({ error: EXTRACTION_UPLOAD_MISSING });
     }
 
+    // Capacity check, insert and enqueue run in one synchronous step.
+    let attempt = null;
+    if (attemptMapKey) {
+      evictExpiredAttempts();
+      if (attempts.size >= attemptCap) {
+        return res.status(429).json({ error: 'Too many extractions in progress' });
+      }
+      attempt = { corpusId, filename, state: 'queued', at: attemptNow(), endedAt: null };
+      attempts.set(attemptMapKey, attempt);
+    }
+    // Attempt-bearing events go to the initiating user only.
+    const eventTarget = attempt ? { userId: req.user?.id ?? null } : undefined;
+    const attemptFields = attempt ? { attempt_id: attemptId } : {};
+
     const queueState = enqueueExtractionTask(corpusId, async () => {
       await new Promise((resolveTask) => {
         let settled = false;
@@ -4722,6 +4779,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
           resolveTask();
         };
         const sendExtractionStarted = () => {
+          if (attempt) attempt.state = 'running';
           send(`[extract-status][corpus=${corpusTag}][base=${baseName}][file=${filename}] started`);
           sendEvent({
             kind: 'extraction',
@@ -4729,7 +4787,8 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
             corpus_id: Number.isFinite(Number(corpusId)) ? Number(corpusId) : null,
             base_name: baseName,
             filename,
-          });
+            ...attemptFields,
+          }, eventTarget);
         };
         const sendExtractionSignal = ({ status = 'success', mode = '', reason = '' } = {}) => {
           const parts = [
@@ -4742,6 +4801,10 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
           ];
           if (mode) parts.push(`mode=${mode}`);
           if (reason) parts.push(`reason=${reason}`);
+          if (attempt) {
+            attempt.state = status === 'success' ? 'success' : 'failed';
+            attempt.endedAt = attemptNow();
+          }
           send(parts.join(' '));
           sendEvent({
             kind: 'extraction',
@@ -4752,7 +4815,8 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
             status,
             mode: mode || null,
             reason: reason || null,
-          });
+            ...attemptFields,
+          }, eventTarget);
         };
         const cleanupSharedUpload = async () => {
           if (!sharedUploadedFileName) return;
@@ -5150,10 +5214,21 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
         : inputExists
           ? 'Bibliography extraction process started.'
           : 'Bibliography parsing started (reusing previously extracted reference pages).',
-      state: queueState.queued ? 'queued' : 'started',
+      // The task starts after this reply; its started event says so.
+      state: attempt ? 'queued' : queueState.queued ? 'queued' : 'started',
       queued: queueState.queued,
       queue_position: queueState.queuePosition,
+      ...attemptFields,
+      boot_id: bootId,
     });
+  });
+
+  // The caller's own attempt only, and only while the caller can still read
+  // its corpus; anything else is 'unknown' (FE-73, spec D8).
+  app.get('/api/extract-bibliography/attempts/:attemptId', requireAuthMiddleware, (req, res) => {
+    const entry = attempts.get(attemptKey(req.user, String(req.params.attemptId || '')));
+    const readable = entry && (isStubMode() || resolveCorpusRole(authDb, req.user, entry.corpusId, authConfig));
+    return res.json({ state: readable ? entry.state : 'unknown', boot_id: bootId });
   });
   // --- END NEW ENDPOINT ---
 

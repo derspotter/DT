@@ -97,8 +97,8 @@ function broadcast(message) {
   appendLogLine(pipelineLogFile, `[${new Date().toISOString()}] ${escapeLogLineBreaks(message)}`);
 }
 
-function broadcastEvent(payload) {
-  logSocket?.broadcastEvent(payload);
+function broadcastEvent(payload, target) {
+  logSocket?.broadcastEvent(payload, target);
 }
 
 const app = createApp({ broadcast, broadcastEvent });

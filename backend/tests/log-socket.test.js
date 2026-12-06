@@ -3,13 +3,26 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import Database from 'better-sqlite3'
+import bcrypt from 'bcryptjs'
 import jwt from 'jsonwebtoken'
+import request from 'supertest'
 import WebSocket from 'ws'
 import { jest } from '@jest/globals'
 
 const authConfig = { jwtSecret: 's', adminUsername: 'admin' }
 const sign = (userId, opts = {}) => jwt.sign({ sub: userId, username: 'x' }, authConfig.jwtSecret, opts)
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+// The end-to-end case runs a real extraction POST; a fake interpreter stands
+// in for every Python child (each exits at once, the run ends 'failed').
+const FAKE_PYTHON = `#!/usr/bin/env node
+process.exit(0)
+`
+const E2E_ENV = {
+  RAG_FEEDER_JWT_SECRET: 'log-socket-e2e-secret',
+  RAG_ADMIN_USER: 'log-socket-e2e-admin',
+  RAG_ADMIN_PASSWORD: 'log-socket-e2e-admin-password',
+}
 
 describe('log WebSocket', () => {
   let tmpDir = ''
@@ -18,11 +31,29 @@ describe('log WebSocket', () => {
   const servers = []
   const sockets = []
   const ids = {}
+  const savedEnv = {}
+  let appModule
 
   beforeAll(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dt-log-socket-'))
     process.env.RAG_FEEDER_DB_PATH = path.join(tmpDir, 'app.db')
-    const appModule = await import('../src/app.js')
+    const fakePython = path.join(tmpDir, 'fake-python')
+    fs.writeFileSync(fakePython, FAKE_PYTHON)
+    fs.chmodSync(fakePython, 0o755)
+    fs.mkdirSync(path.join(tmpDir, 'uploads'))
+    const env = {
+      ...E2E_ENV,
+      RAG_FEEDER_PYTHON: fakePython,
+      RAG_FEEDER_UPLOADS_DIR: path.join(tmpDir, 'uploads'),
+      RAG_FEEDER_ARTIFACTS_DIR: path.join(tmpDir, 'artifacts'),
+      RAG_FEEDER_STUB: undefined,
+    }
+    for (const [key, value] of Object.entries(env)) {
+      savedEnv[key] = process.env[key]
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    appModule = await import('../src/app.js')
     ;({ attachLogSocket } = await import('../src/logSocket.js'))
     authDb = new Database(path.join(tmpDir, 'auth.db'))
     appModule.ensureAuthSchema(authDb)
@@ -37,8 +68,10 @@ describe('log WebSocket', () => {
     ids.revoked = addUser('revoked')
     ids.deleted = addUser('deleted')
     ids.member2 = addUser('member2')
+    ids.member3 = addUser('member3')
     const grant = authDb.prepare("INSERT INTO user_corpora (user_id, corpus_id, role) VALUES (?, ?, 'viewer')")
     grant.run(ids.member, 1)
+    grant.run(ids.member3, 1)
     grant.run(ids.revoked, 1)
     grant.run(ids.revoked, 3)
     grant.run(ids.deleted, 1)
@@ -58,6 +91,10 @@ describe('log WebSocket', () => {
     )
     authDb?.close()
     delete process.env.RAG_FEEDER_DB_PATH
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
     if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true })
   })
 
@@ -274,4 +311,89 @@ describe('log WebSocket', () => {
     await delay(20)
     expect(client.ws.readyState).toBe(WebSocket.OPEN)
   })
+  // FE-73, spec D8: a frame that carries an attempt id goes to the initiating
+  // user's sockets only, and the user id never leaves the server.
+  test('an attempt-bearing frame reaches only the initiator, without user_id', async () => {
+    const { url, logSocket } = await start()
+    const one = connect(url, ['bearer', sign(ids.member)])
+    const three = connect(url, ['bearer', sign(ids.member3)])
+    await Promise.all([one.opened, three.opened])
+    const frame = { kind: 'extraction', event: 'started', corpus_id: 1, filename: 'p.pdf', attempt_id: 'attempt-0001' }
+    logSocket.broadcastEvent({ ...frame, user_id: ids.member }, { userId: ids.member })
+    logSocket.broadcastEvent({ kind: 'extraction', event: 'started', corpus_id: 1, filename: 'q.pdf' })
+    logSocket.broadcastEvent(SENTINEL(1))
+    await Promise.all([one.waitFor(isSentinel), three.waitFor(isSentinel)])
+    expect(one.messages.filter((m) => !isSentinel(m)).map((m) => JSON.parse(m))).toEqual([
+      frame,
+      { kind: 'extraction', event: 'started', corpus_id: 1, filename: 'q.pdf' },
+    ])
+    expect(three.messages.filter((m) => !isSentinel(m)).map((m) => JSON.parse(m))).toEqual([
+      { kind: 'extraction', event: 'started', corpus_id: 1, filename: 'q.pdf' },
+    ])
+  })
+
+  test("end to end: a member's extraction POST sends its started frame to that member's socket only", async () => {
+    const consoleSpies = ['log', 'warn', 'error'].map((method) => jest.spyOn(console, method).mockImplementation(() => {}))
+    let liveSocket = null
+    // index.js's forwarder: broadcastEvent(payload, target) passes target through.
+    const app = appModule.createApp({
+      broadcast: (line) => liveSocket?.broadcast(line),
+      broadcastEvent: (payload, target) => liveSocket?.broadcastEvent(payload, target),
+    })
+    try {
+      const db = app.authDb
+      const password = 'e2e-password'
+      const addUser = (username) => Number(db.prepare(
+        `INSERT INTO users (username, password_hash, email, account_status, password_set_at)
+         VALUES (?, ?, ?, 'active', CURRENT_TIMESTAMP)`
+      ).run(username, bcrypt.hashSync(password, 4), `${username}@example.test`).lastInsertRowid)
+      const first = addUser('e2e-first')
+      const second = addUser('e2e-second')
+      const corpusId = Number(db.prepare('INSERT INTO corpora (name, owner_user_id) VALUES (?, ?)').run('E2E', first).lastInsertRowid)
+      const member = db.prepare('INSERT INTO user_corpora (user_id, corpus_id, role) VALUES (?, ?, ?)')
+      member.run(first, corpusId, 'owner')
+      member.run(second, corpusId, 'editor')
+      db.prepare('UPDATE users SET last_corpus_id = ? WHERE id IN (?, ?)').run(corpusId, first, second)
+      const filename = '00000000-0000-4000-8000-000000000001-e2e.pdf'
+      fs.writeFileSync(path.join(tmpDir, 'uploads', filename), '%PDF-1.4\n%%EOF\n')
+      db.prepare('INSERT INTO staged_uploads (filename, user_id) VALUES (?, ?)').run(filename, first)
+      const tokens = {}
+      for (const [who, username] of [['first', 'e2e-first'], ['second', 'e2e-second']]) {
+        const login = await request(app).post('/api/auth/login').send({ username, password })
+        expect(login.status).toBe(200)
+        tokens[who] = login.body.token
+      }
+
+      const server = http.createServer()
+      liveSocket = attachLogSocket(server, {
+        authDb: db,
+        authConfig: { jwtSecret: E2E_ENV.RAG_FEEDER_JWT_SECRET, adminUsername: E2E_ENV.RAG_ADMIN_USER },
+        isStub: () => false,
+      })
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+      servers.push({ server, logSocket: liveSocket })
+      const wsUrl = `ws://127.0.0.1:${server.address().port}/api/ws`
+      const one = connect(wsUrl, ['bearer', tokens.first])
+      const two = connect(wsUrl, ['bearer', tokens.second])
+      await Promise.all([one.opened, two.opened])
+
+      const attemptId = 'e2e-attempt-0001'
+      const res = await request(app)
+        .post(`/api/extract-bibliography/${filename}`)
+        .set('Authorization', `Bearer ${tokens.first}`)
+        .send({ corpusId, attemptId })
+      expect(res.status).toBe(202)
+      const isFrame = (event) => (m) => m.startsWith('{') && JSON.parse(m).kind === 'extraction' && JSON.parse(m).event === event
+      await one.waitFor(isFrame('done'))
+      liveSocket.broadcastEvent(SENTINEL(corpusId))
+      await two.waitFor(isSentinel)
+      const started = one.messages.filter(isFrame('started')).map((m) => JSON.parse(m))
+      expect(started).toEqual([{ kind: 'extraction', event: 'started', corpus_id: corpusId, base_name: path.basename(filename, '.pdf'), filename, attempt_id: attemptId }])
+      expect(two.messages.filter((m) => m.startsWith('{') && JSON.parse(m).kind === 'extraction')).toEqual([])
+      // The text lines keep today's corpus delivery.
+      expect(two.messages.some((m) => m.includes('[extract-status]') && m.includes(filename))).toBe(true)
+    } finally {
+      consoleSpies.forEach((spy) => spy.mockRestore())
+    }
+  }, 15_000)
 })

@@ -100,7 +100,7 @@ async function requestJson(path, {
     }
     if (!response.ok) {
       const text = await response.text().catch(() => '')
-      throw Object.assign(new Error(errorText(text) || errorMessage), { status: response.status })
+      throw Object.assign(new Error(errorText(text) || errorMessage), { status: response.status }, errorFields(text))
     }
     return raw ? response : response.json()
   })
@@ -117,6 +117,20 @@ function errorText(text) {
     // not JSON; use the text as is
   }
   return text
+}
+
+// The machine-readable fields of an error body, such as the extraction
+// route's `412 { code: 'boot_changed', boot_id }`.
+function errorFields(text) {
+  try {
+    const parsed = JSON.parse(text)
+    const fields = {}
+    if (parsed && typeof parsed.code === 'string') fields.code = parsed.code
+    if (parsed && typeof parsed.boot_id === 'string') fields.boot_id = parsed.boot_id
+    return fields
+  } catch {
+    return {}
+  }
 }
 
 function dispositionFilename(response) {
@@ -139,8 +153,18 @@ export async function login({ username, password }) {
   })
 }
 
+// The server process's boot id as of the latest /api/auth/me answer; an
+// Extract click snapshots it (FE-73).
+let knownBootId = ''
+
+export function getKnownBootId() {
+  return knownBootId
+}
+
 export async function fetchMe() {
-  return requestJson('/api/auth/me', { errorMessage: 'Failed to load user' })
+  const payload = await requestJson('/api/auth/me', { errorMessage: 'Failed to load user' })
+  if (typeof payload?.boot_id === 'string') knownBootId = payload.boot_id
+  return payload
 }
 
 export async function requestPasswordReset(email) {
@@ -290,11 +314,24 @@ export async function importSeed(filename, kind, { corpusId } = {}) {
   })
 }
 
-export async function extractBibliography(filename, { corpusId } = {}) {
+// `attemptId` names the Extract click (a retry resends it); `expectedBootId`
+// is sent by retries only, so a restarted server answers 412 instead of
+// starting a second run.
+export async function extractBibliography(filename, { corpusId, attemptId, expectedBootId } = {}) {
+  const body = {}
+  if (Number.isFinite(corpusId)) body.corpusId = corpusId
+  if (attemptId) body.attemptId = attemptId
+  if (expectedBootId) body.expectedBootId = expectedBootId
   return requestJson(`/api/extract-bibliography/${encodeURIComponent(filename)}`, {
     method: 'POST',
-    body: Number.isFinite(corpusId) ? { corpusId } : undefined,
+    body: Object.keys(body).length ? body : undefined,
     errorMessage: 'Extraction failed',
+  })
+}
+
+export async function fetchExtractionAttempt(attemptId) {
+  return requestJson(`/api/extract-bibliography/attempts/${encodeURIComponent(attemptId)}`, {
+    errorMessage: 'Failed to load the extraction status',
   })
 }
 

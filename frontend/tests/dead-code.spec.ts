@@ -40,7 +40,9 @@ async function mockBackend(page: Page, counters: { latest: number }, hook: Hook 
       })
     }
     if (path.startsWith('/api/extract-bibliography/') && method === 'POST') {
-      return fulfil(route, { state: 'started' })
+      // FE-73: the 202 echoes the click's attempt id; the run starts later.
+      const attemptId = String(route.request().postDataJSON()?.attemptId)
+      return fulfil(route, { attempt_id: attemptId, state: 'queued', boot_id: 'boot-1' }, 202)
     }
     if (path === '/api/corpus') return fulfil(route, { items: [], total: 0, source: 'api', stage_totals: {} })
     if (path === '/api/recursion-config') return fulfil(route, { keyword: {} })
@@ -95,10 +97,12 @@ test('extraction completion reports the seed count without fetching bibliography
     (req) => new URL(req.url()).pathname === '/api/extract-bibliography/paper.pdf' && req.method() === 'POST'
   )
   await extractButton.click()
-  await extractRequest
+  const attemptId = String((await extractRequest).postDataJSON()?.attemptId)
+  await expect(uploadRow.locator('.status')).toHaveText('queued')
+  ws.socket!.send(frame('paper', { event: 'started', attempt_id: attemptId }))
   await expect(page.getByRole('progressbar', { name: 'Extraction progress' })).toBeVisible()
 
-  ws.socket!.send(frame('paper', { event: 'done', status: 'success' }))
+  ws.socket!.send(frame('paper', { event: 'done', status: 'success', attempt_id: attemptId }))
 
   await expect(page.getByText('Extraction complete.')).toBeVisible()
   // The run finishes after its 1200 ms grace period; no entries fetch happened.
