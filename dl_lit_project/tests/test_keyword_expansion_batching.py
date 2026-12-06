@@ -1025,3 +1025,42 @@ def test_sigterm_during_an_executor_error_unwind_still_wakes_the_waiting_worker(
     status = db.conn.execute("SELECT status FROM search_runs WHERE id = ?", (run_id,)).fetchone()[0]
     db.close_connection()
     assert status == "cancelled"
+
+
+# --- final review: only request failures are ordinary batch failures (SFH 3) ---------------------
+
+def _detail_batches_raising(monkeypatch, exc_for_first_batch):
+    """A downstream crawl of 200 ids in two detail batches; the W1 batch raises, the other answers."""
+    mod = _load(monkeypatch)
+
+    def details(ids, *args, **kwargs):
+        if str(ids[0]).rsplit("/", 1)[-1] == "W1":
+            raise exc_for_first_batch
+        return [{"openalex_id": wid, "title": f"t {wid}"} for wid in ids]
+
+    monkeypatch.setattr(mod, "fetch_work_details_batch", details)
+    base = [_work("W1000", refs=[f"W{i}" for i in range(1, 201)])]
+    return mod, base
+
+
+@pytest.mark.parametrize("exc", [
+    requests.ConnectionError("connection reset"),
+    utils.OpenAlexRedirectNotFollowed("OpenAlex answered a redirect (302) to https://elsewhere.example; not followed"),
+    json.JSONDecodeError("Expecting value", "<html>", 0),
+])
+def test_a_request_failure_is_an_ordinary_batch_failure_named_by_type(monkeypatch, capsys, exc):
+    mod, base = _detail_batches_raising(monkeypatch, exc)
+    all_items = list(base)
+
+    stats = mod._crawl_direction(base, 1, 0, None, "downstream", all_items, set(), None)
+
+    assert stats["quota_exhausted"] is False and stats["added"] == 100
+    out = capsys.readouterr().out
+    assert f"Expansion detail request failed: {type(exc).__name__}:" in out
+
+
+def test_an_attribute_error_in_row_mapping_fails_the_run(monkeypatch, capsys):
+    mod, base = _detail_batches_raising(monkeypatch, AttributeError("'NoneType' object has no attribute 'get'"))
+
+    with pytest.raises(AttributeError, match="no attribute 'get'"):
+        mod.expand_references_recursive(base, 1, 0, 0, None, include_downstream=True, include_upstream=False)

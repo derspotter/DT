@@ -41,6 +41,7 @@ from dl_lit.keyword_search import (
 )
 from dl_lit.utils import (
     OpenAlexRateLimitExceeded,
+    OpenAlexRedirectNotFollowed,
     get_global_rate_limiter,
     get_openalex_session,
     openalex_request_json,
@@ -472,6 +473,11 @@ def _id_batches(ids):
     return [ids[start:start + _CRAWL_BATCH] for start in range(0, len(ids), _CRAWL_BATCH)]
 
 
+# A request that failed: the crawl warns and goes on without that batch. A JSON decode error
+# is the ValueError of an unparsable answer.
+_ORDINARY_CRAWL_FAILURES = (requests.RequestException, OpenAlexRedirectNotFollowed, json.JSONDecodeError)
+
+
 def _run_crawl_requests(pool, tasks, stop_event):
     """Run ``tasks`` (``(key, fn)`` pairs, in order) with at most 8 in flight.
 
@@ -502,8 +508,9 @@ def _run_crawl_requests(pool, tasks, stop_event):
             except OpenAlexRateLimitExceeded as exc:
                 stop_event.set()  # already set by the worker; a no-op then
                 outcomes[key] = (False, exc)
-            except Exception as exc:  # an ordinary batch failure; the crawl continues
+            except _ORDINARY_CRAWL_FAILURES as exc:  # an ordinary batch failure; the crawl continues
                 outcomes[key] = (False, exc)
+            # Anything else (a bug in row mapping, say) propagates: the run fails.
 
 
 def _crawl_failures(outcomes, what):
@@ -516,7 +523,7 @@ def _crawl_failures(outcomes, what):
         if isinstance(value, OpenAlexRateLimitExceeded):
             quota_error = quota_error or value
         else:
-            print(f"[OpenAlex WARN] Expansion {what} request failed: {redact_openalex_key(value)}")
+            print(f"[OpenAlex WARN] Expansion {what} request failed: {type(value).__name__}: {redact_openalex_key(value)}")
     return quota_error
 
 
