@@ -562,6 +562,7 @@ function deferred() {
 type Entry = {
   attemptId: string; bootId: string; clickBootId: string; status: string; message: string; resolved: boolean
   startedAt: number; deadlineAt: number; retryDueAt: number; retries: number; retryPending: boolean
+  statusRechecks: number; statusDueAt: number; statusRecheckPending: boolean
 } | null
 const entryOf = (page: import('@playwright/test').Page, key: string): Promise<Entry> =>
   page.evaluate((k) => (window as any).__dtExtraction.entry(k), key)
@@ -1295,4 +1296,95 @@ test('a held same-boot failed reply still applies after a newer status GET answe
   await expect(rowStatus(page)).toHaveText('failed')
   await expect(uploadRow(page, 'paper.pdf')).toContainText('Extraction failed')
   await expect(extractButton(page)).toBeEnabled()
+})
+
+// --- final review: a failed status check is re-checked (FE-73), a 202 without an attempt id ---
+
+const warningsOf = (page: import('@playwright/test').Page) => {
+  const warnings: string[] = []
+  page.on('console', (message) => {
+    if (message.type() === 'warning') warnings.push(message.text())
+  })
+  return warnings
+}
+
+// An acknowledged attempt whose run ended while the socket was down; the
+// page clock is paused, and the reconnect (3 s) is run with it.
+async function reconnectWithClock(page: import('@playwright/test').Page, state: BootedCorpora) {
+  const connects = state.connects
+  state.socket!.close({ code: 4000, reason: 'transient' })
+  await expect.poll(async () => {
+    await page.clock.runFor(500)
+    return state.connects
+  }).toBe(connects + 1)
+}
+
+async function acknowledgedWithClock(page: import('@playwright/test').Page) {
+  const state = await bootCorpora(page, { clock: true })
+  await uploadPdfRow(page)
+  const attemptId = await clickExtract(page, state)
+  await settleExtractReplies(page)
+  expect(await entryOf(page, KEY())).toMatchObject({ status: 'queued', resolved: true })
+  await page.clock.pauseAt((await pageNow(page)) + 1000)
+  return { state, attemptId }
+}
+
+// The entry's failed status check has been handled: its re-check is scheduled.
+async function recheckScheduled(page: import('@playwright/test').Page, count: number) {
+  await expect.poll(async () => {
+    const entry = await entryOf(page, KEY())
+    return entry?.statusRecheckPending && entry.statusRechecks === count
+  }).toBe(true)
+  return (await entryOf(page, KEY()))!.statusDueAt - (await pageNow(page))
+}
+
+test('a reconnect status GET answered 502 with the done event missed is re-checked at 5 s; the failed reply settles the row', async ({ page }) => {
+  const warnings = warningsOf(page)
+  const { state, attemptId } = await acknowledgedWithClock(page)
+  state.runs.set(attemptId, 'failed')
+  state.statusSteps.push({ status: 502 })
+  await reconnectWithClock(page, state)
+  expect(await recheckScheduled(page, 1)).toBe(5_000)
+  expect(state.statusCalls).toEqual([attemptId])
+  expect(warnings.some((w) => w.includes('[extract] status check failed') && w.includes(attemptId))).toBe(true)
+  await expect(rowStatus(page)).toHaveText('queued')
+  await expect(extractButton(page)).toBeDisabled()
+  await page.clock.runFor(4_999)
+  expect(state.statusCalls).toHaveLength(1)
+  await page.clock.runFor(1)
+  await expect.poll(() => state.statusCalls.length).toBe(2)
+  await expect(rowStatus(page)).toHaveText('failed')
+  await expect(uploadRow(page, 'paper.pdf')).toContainText('Extraction failed')
+  await expect(extractButton(page)).toBeEnabled()
+})
+
+test('failed status re-checks go out after 5 s, 30 s, then every 60 s; when the 10th fails the outcome is unknown', async ({ page }) => {
+  const { state, attemptId } = await acknowledgedWithClock(page)
+  for (let i = 0; i < 11; i += 1) state.statusSteps.push({ status: 503 })
+  await reconnectWithClock(page, state)
+  const delays = [5_000, 30_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000]
+  for (const [index, delay] of delays.entries()) {
+    expect(await recheckScheduled(page, index + 1)).toBe(delay)
+    await page.clock.runFor(delay)
+    await expect.poll(() => state.statusCalls.length).toBe(index + 2)
+  }
+  await expect.poll(async () => (await entryOf(page, KEY()))?.status).toBe('unknown')
+  expect((await entryOf(page, KEY()))?.statusRecheckPending).toBe(false)
+  await expect(uploadRow(page, 'paper.pdf')).toContainText(UNKNOWN)
+  await expect(extractButton(page)).toBeEnabled()
+  await page.clock.runFor(120_000)
+  expect(state.statusCalls).toEqual(new Array(11).fill(attemptId))
+})
+
+test('a 202 without any attempt id is outcome unknown at once and logged', async ({ page }) => {
+  const warnings = warningsOf(page)
+  const state = await bootCorpora(page)
+  await uploadPdfRow(page)
+  state.extractSteps.push({ body: { state: 'queued', boot_id: 'boot-1' } })
+  const attemptId = await clickExtract(page, state)
+  await settleExtractReplies(page)
+  expect(await entryOf(page, KEY())).toMatchObject({ status: 'unknown', resolved: false })
+  await expect(uploadRow(page, 'paper.pdf')).toContainText(UNKNOWN)
+  await expect(extractButton(page)).toBeEnabled()
+  expect(warnings.some((w) => w.includes('[extract] 202 without attempt_id') && w.includes(attemptId))).toBe(true)
 })

@@ -2737,6 +2737,12 @@
   const EXTRACTION_RETRY_EVERY_MS = 30_000
   const EXTRACTION_RETRY_LIMIT_MS = 600_000
   const AMBIGUOUS_HTTP_STATUSES = new Set([408, 500, 502, 503, 504])
+  // A failed status check of an acknowledged attempt is re-checked after 5 s,
+  // 30 s, then every 60 s; when the 10th re-check fails too, the outcome is
+  // unknown (a missed done event may never be seen otherwise).
+  const STATUS_RECHECK_DELAYS_MS = [5_000, 30_000]
+  const STATUS_RECHECK_EVERY_MS = 60_000
+  const STATUS_RECHECK_LIMIT = 10
   const OUTCOME_UNKNOWN_MESSAGE = 'Outcome unknown — check the seed list'
   // A definite server state and the row it shows.
   const ATTEMPT_ROWS = {
@@ -2799,8 +2805,16 @@
     entry.retryDueAt = 0
   }
 
+  function clearStatusRecheck(entry) {
+    if (!entry.statusTimer) return
+    clearTimeout(entry.statusTimer)
+    entry.statusTimer = null
+    entry.statusDueAt = 0
+  }
+
   function clearAttemptTimers(entry) {
     clearAttemptRetry(entry)
+    clearStatusRecheck(entry)
     if (entry.deadlineTimer) {
       clearTimeout(entry.deadlineTimer)
       entry.deadlineTimer = null
@@ -2916,6 +2930,10 @@
       running: false,
       // Only the newest status GET's reply applies.
       statusSeq: 0,
+      // Re-checks scheduled since the last status check that answered.
+      statusRechecks: 0,
+      statusTimer: null,
+      statusDueAt: 0,
     }
     extractionAttempts.set(key, entry)
     entry.deadlineTimer = setTimeout(() => {
@@ -2947,8 +2965,15 @@
       return
     }
     if (!attemptIsCurrent(entry) || attemptIsTerminal(entry)) return
+    // A 202 without any attempt id comes from a backend that does not track
+    // attempts (an old one during a deploy): nothing will ever answer for it.
+    if (payload?.attempt_id === undefined) {
+      console.warn('[extract] 202 without attempt_id', entry.attemptId)
+      markAttemptUnknown(entry)
+      return
+    }
     // A reply for another attempt is not this attempt's answer.
-    if (payload?.attempt_id !== entry.attemptId) return
+    if (payload.attempt_id !== entry.attemptId) return
     if (settleIfOverdue(entry)) return
     apiStatus = 'online'
     const state = String(payload?.state || '')
@@ -3013,17 +3038,20 @@
   }
 
   // A status GET; returns the reply only when it is still the newest GET of
-  // a current entry, else null (a stale sample never applies).
+  // a current entry, else null (a stale sample never applies). A failed GET
+  // gives a null reply and its error.
   async function fetchAttemptStatus(entry) {
     const seq = ++entry.statusSeq
     let reply
+    let error = null
     try {
       reply = await fetchExtractionAttempt(entry.attemptId)
-    } catch {
+    } catch (caught) {
       reply = null
+      error = caught
     }
-    if (!attemptIsCurrent(entry)) return { current: false, newest: false, reply: null }
-    return { current: true, newest: seq === entry.statusSeq, reply }
+    if (!attemptIsCurrent(entry)) return { current: false, newest: false, reply: null, error }
+    return { current: true, newest: seq === entry.statusSeq, reply, error }
   }
 
   function terminalReply(reply) {
@@ -3055,11 +3083,43 @@
   // from an older one still does.
   async function checkAttemptStatus(entry) {
     if (!entry.resolved || attemptIsTerminal(entry)) return
+    clearStatusRecheck(entry)
     const attemptId = entry.attemptId
-    const { current, newest, reply } = await fetchAttemptStatus(entry)
-    if (!current || !reply) return
+    const { current, newest, reply, error } = await fetchAttemptStatus(entry)
+    if (error) console.warn('[extract] status check failed', attemptId, error)
+    if (!current) return
+    if (!reply) {
+      if (newest && entry.attemptId === attemptId) handleStatusCheckFailure(entry, error)
+      return
+    }
     if (!newest && !(terminalReply(reply) && reply.boot_id === entry.bootId)) return
+    entry.statusRechecks = 0
     applyAttemptStatusReply(entry, attemptId, reply)
+  }
+
+  // The newest status check of an acknowledged attempt failed: a 401 ends
+  // it; anything else is re-checked (session and attempt re-checked before
+  // each send) until the limit, then the outcome is unknown.
+  function handleStatusCheckFailure(entry, error) {
+    if (!entry.resolved || attemptIsTerminal(entry)) return
+    if (error?.status === 401) {
+      settleAttempt(entry, 'failed', { message: 'Session expired. Please sign in again.' })
+      return
+    }
+    if (entry.statusRechecks >= STATUS_RECHECK_LIMIT) {
+      markAttemptUnknown(entry)
+      return
+    }
+    const delay = STATUS_RECHECK_DELAYS_MS[entry.statusRechecks] ?? STATUS_RECHECK_EVERY_MS
+    entry.statusRechecks += 1
+    clearStatusRecheck(entry)
+    entry.statusDueAt = Date.now() + delay
+    entry.statusTimer = setTimeout(() => {
+      entry.statusTimer = null
+      entry.statusDueAt = 0
+      if (!attemptIsCurrent(entry) || !entry.resolved || attemptIsTerminal(entry)) return
+      void checkAttemptStatus(entry)
+    }, delay)
   }
 
   // A status reply applies only to a resolved entry that still holds that
@@ -5171,8 +5231,8 @@
         entry: (key) => {
           const entry = extractionAttempts.get(key)
           if (!entry) return null
-          const { attemptId, bootId, clickBootId, status, message, resolved, ambiguous, checkDeferred, startedAt, deadlineAt, retryDueAt, retries } = entry
-          return { attemptId, bootId, clickBootId, status, message, resolved, ambiguous, checkDeferred, startedAt, deadlineAt, retryDueAt, retries, retryPending: Boolean(entry.retryTimer) }
+          const { attemptId, bootId, clickBootId, status, message, resolved, ambiguous, checkDeferred, startedAt, deadlineAt, retryDueAt, retries, statusRechecks, statusDueAt } = entry
+          return { attemptId, bootId, clickBootId, status, message, resolved, ambiguous, checkDeferred, startedAt, deadlineAt, retryDueAt, retries, retryPending: Boolean(entry.retryTimer), statusRechecks, statusDueAt, statusRecheckPending: Boolean(entry.statusTimer) }
         },
       }
     }
