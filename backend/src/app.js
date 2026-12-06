@@ -15,7 +15,7 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import nodemailer from 'nodemailer';
 import { bucketCounts, listDownloads, listIngestRuns, readIngestStats, readWorkStateCounts, workStatus } from './pipelineReads.js';
-import { listCorpus, corpusStageStatuses } from './corpusList.js';
+import { listCorpus, corpusStageStatuses, ensureWorkSortKeys } from './corpusList.js';
 import { tableExists, listTableColumns, parseJson } from './dbHelpers.js';
 import { normalizeDoi, normalizeOpenAlexId } from './identifiers.js';
 import { createPythonRunner } from './pythonProcess.js';
@@ -1032,6 +1032,9 @@ export function ensureAuthSchema(db) {
   ensureColumn(db, 'works', 'download_lease_expires_at', 'INTEGER');
   db.exec(`CREATE INDEX IF NOT EXISTS idx_works_state ON works(download_status, metadata_status, metadata_lease_expires_at, download_lease_expires_at);`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_works_year_id ON works(year, id);`);
+  // The corpus list's precomputed sort/search keys and their invalidation
+  // triggers; index.js starts the background refresh that fills them.
+  ensureWorkSortKeys(db);
   // The graph node lookup's identifier indexes, same DDL as WORKS_INDEXES in
   // db_manager.py (no-ops on a Python-initialised database). On a Node-only
   // database with duplicate identifiers the unique index cannot be built: boot

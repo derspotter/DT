@@ -130,7 +130,7 @@ def load_seed_provenance(conn, corpus_id, pdf_source_labels, search_source_label
         FROM seed_candidates_in_corpus
         WHERE corpus_id = ?
           AND work_id IS NOT NULL
-        ORDER BY marked_at DESC
+        ORDER BY marked_at DESC, rowid DESC
         """,
         (corpus_id,),
     ).fetchall()

@@ -5,7 +5,13 @@
 // status buckets and provenance labels must stay byte-for-byte equal to what
 // the script prints. Filtering, counting, sorting and paging happen in SQL;
 // labels are computed in JS for the returned page only, except for the `seed`
-// sort, whose key is the label itself.
+// sort, whose key is the label itself. Their lookups (PDF metadata, search
+// runs, seed markers) are read for the keys those rows name only.
+//
+// The text sort and search keys are precomputed in work_sort_keys (one row per
+// work, refreshed in the background by refreshWorkSortKeys); a stale or
+// missing key falls back to the JS function, so results never depend on the
+// refresh, only the speed does.
 import { tableExists } from './dbHelpers.js'
 import { readWorkStateCounts, bucketCounts, corpusIsSmall, memoised, noteCommittedState, SMALL_CORPUS_LIMIT } from './pipelineReads.js'
 
@@ -171,17 +177,149 @@ function rawYearOrderMatches(db) {
       OR EXISTS (SELECT 1 FROM works WHERE typeof(year) NOT IN ('integer', 'null')) AS bad`).get().bad)
 }
 
-function sortExpression(column, addedSql) {
+// A precomputed key of work_sort_keys with its JS function as the fallback.
+// The correlated scalar lookup needs no join, so it drops into every query
+// shape without changing its FROM clause; COALESCE evaluates the fallback only
+// for a stale (NULL) or missing key.
+function storedKey(hasKeys, column, fallback) {
+  return hasKeys ? `COALESCE((SELECT k.${column} FROM work_sort_keys k WHERE k.work_id = w.id), ${fallback})` : fallback
+}
+
+// Status words change on every worker step, so they get no stored key: ASCII
+// text (byte length equal to character length) takes SQLite's lower(), which
+// equals str.lower() there; NULL, numbers and non-ASCII text take the JS function.
+const asciiLower = (x) => `CASE WHEN typeof(${x}) = 'text' AND length(CAST(${x} AS BLOB)) = length(${x}) THEN lower(${x}) ELSE dt_corpus_lower(${x}) END`
+
+function sortExpression(column, addedSql, hasKeys) {
   switch (column) {
-    case 'title': return 'dt_corpus_lower(w.title)'
-    case 'authors': return 'dt_corpus_authors_key(w.authors)'
+    case 'title': return storedKey(hasKeys, 'title_key', 'dt_corpus_lower(w.title)')
+    case 'authors': return storedKey(hasKeys, 'authors_key', 'dt_corpus_authors_key(w.authors)')
     case 'year': return YEAR_SQL
     // str(added_at or ""): ISO timestamps sort lexically.
     case 'added': return `CASE WHEN ${addedSql} IS NULL OR ${addedSql} = '' THEN '' ELSE CAST(${addedSql} AS TEXT) END`
-    case 'source': return 'dt_corpus_lower(w.source)'
-    case 'metadata': return 'dt_corpus_lower(w.metadata_status)'
-    case 'download': return 'dt_corpus_lower(w.download_status)'
+    case 'source': return storedKey(hasKeys, 'source_key', 'dt_corpus_lower(w.source)')
+    case 'metadata': return asciiLower('w.metadata_status')
+    case 'download': return asciiLower('w.download_status')
     default: return null
+  }
+}
+
+// --- Stored sort/search keys (work_sort_keys) ----------------------------------
+
+// Plain-SQL triggers (no custom function), so Python's sqlite3 writers keep the
+// keys stale-marked without any change. Delete-then-insert, never OR REPLACE /
+// OR IGNORE: an outer INSERT OR IGNORE / UPDATE OR IGNORE imposes its conflict
+// policy on the trigger's statements and could otherwise leave an old key.
+const WORK_SORT_KEYS_DDL = `
+  CREATE TABLE IF NOT EXISTS work_sort_keys (work_id INTEGER PRIMARY KEY, title_key TEXT, authors_key TEXT, source_key TEXT, search_text TEXT);
+  CREATE INDEX IF NOT EXISTS idx_work_sort_keys_stale ON work_sort_keys(work_id) WHERE search_text IS NULL;
+  CREATE TRIGGER IF NOT EXISTS trg_work_sort_keys_ai AFTER INSERT ON works BEGIN
+    DELETE FROM work_sort_keys WHERE work_id = NEW.id;
+    INSERT INTO work_sort_keys (work_id) VALUES (NEW.id);
+  END;
+  CREATE TRIGGER IF NOT EXISTS trg_work_sort_keys_au AFTER UPDATE OF id, title, authors, source ON works
+  WHEN OLD.id IS NOT NEW.id OR OLD.title IS NOT NEW.title OR OLD.authors IS NOT NEW.authors OR OLD.source IS NOT NEW.source BEGIN
+    DELETE FROM work_sort_keys WHERE work_id IN (OLD.id, NEW.id);
+    INSERT INTO work_sort_keys (work_id) VALUES (NEW.id);
+  END;
+  CREATE TRIGGER IF NOT EXISTS trg_work_sort_keys_ad AFTER DELETE ON works BEGIN
+    DELETE FROM work_sort_keys WHERE work_id = OLD.id;
+  END;
+`
+
+// Creates the key table and its triggers, and adds one stale row for every
+// work that has none (one indexed pass, no JS function). Schema setup only.
+export function ensureWorkSortKeys(db) {
+  if (!tableExists(db, 'works')) return
+  db.exec(WORK_SORT_KEYS_DDL)
+  db.exec('INSERT INTO work_sort_keys (work_id) SELECT id FROM works WHERE id NOT IN (SELECT work_id FROM work_sort_keys)')
+}
+
+const STALE_PROBE = 'SELECT 1 FROM work_sort_keys WHERE search_text IS NULL LIMIT 1'
+const isBusy = (error) => typeof error?.code === 'string' && error.code.startsWith('SQLITE_BUSY')
+
+// Computes up to `limit` stale keys in one write transaction. busy_timeout is 0
+// for the call (saved and restored), so a held write lock answers
+// { busy: true } at once instead of blocking the event loop.
+export function refreshWorkSortKeys(db, { limit = 1000 } = {}) {
+  const priorBusyTimeout = db.pragma('busy_timeout', { simple: true })
+  db.pragma('busy_timeout = 0')
+  try {
+    if (!tableExists(db, 'work_sort_keys')) return { updated: 0, busy: false, remaining: false }
+    const batch = db.transaction(() => {
+      const stale = db.prepare(`SELECT k.work_id, w.id AS id, w.title, w.authors, w.source
+        FROM work_sort_keys k LEFT JOIN works w ON w.id = k.work_id
+        WHERE k.search_text IS NULL LIMIT ?`).all(limit)
+      const update = db.prepare('UPDATE work_sort_keys SET title_key = ?, authors_key = ?, source_key = ?, search_text = ? WHERE work_id = ?')
+      const drop = db.prepare('DELETE FROM work_sort_keys WHERE work_id = ?')
+      for (const row of stale) {
+        // A key whose work is gone (no trigger removed it) is dropped, so it
+        // cannot keep the job busy.
+        if (row.id === null) drop.run(row.work_id)
+        else update.run(strOrEmpty(row.title).toLowerCase(), authorsSortKey(row.authors), strOrEmpty(row.source).toLowerCase(), searchableText(row.title, row.authors, row.source), row.work_id)
+      }
+      return { updated: stale.length, busy: false, remaining: Boolean(db.prepare(STALE_PROBE).get()) }
+    })
+    return batch.immediate()
+  } catch (error) {
+    if (isBusy(error)) return { updated: 0, busy: true, remaining: true }
+    throw error
+  } finally {
+    db.pragma(`busy_timeout = ${Number(priorBusyTimeout)}`)
+  }
+}
+
+// Background fill: after a committed batch that left stale rows, the next one
+// runs on setImmediate (requests are served in between); when none remain, or
+// after SQLITE_BUSY, the job waits for an unref'd poll timer whose probe is an
+// index lookup, so a held lock never causes a hot retry loop.
+export function startWorkSortKeyRefresh(db, { pollMs = 5000 } = {}) {
+  let stopped = false
+  let immediate = null
+  let timer = null
+  const later = () => {
+    timer = setTimeout(poll, pollMs)
+    timer.unref?.()
+  }
+  const run = () => {
+    immediate = null
+    if (stopped) return
+    let result
+    try {
+      result = refreshWorkSortKeys(db)
+    } catch (error) {
+      console.error(`[work-sort-keys] refresh failed: ${error?.message ?? error}`)
+      result = { updated: 0, busy: false, remaining: false }
+    }
+    if (!result.busy && result.remaining && result.updated > 0) {
+      immediate = setImmediate(run)
+      immediate.unref?.()
+    } else {
+      later()
+    }
+  }
+  function poll() {
+    timer = null
+    if (stopped) return
+    let stale = false
+    try {
+      stale = tableExists(db, 'work_sort_keys') && Boolean(db.prepare(STALE_PROBE).get())
+    } catch (error) {
+      if (!isBusy(error)) console.error(`[work-sort-keys] probe failed: ${error?.message ?? error}`)
+    }
+    if (stale) run()
+    else later()
+  }
+  immediate = setImmediate(run)
+  immediate.unref?.()
+  return {
+    stop() {
+      stopped = true
+      if (immediate) clearImmediate(immediate)
+      if (timer) clearTimeout(timer)
+      immediate = null
+      timer = null
+    }
   }
 }
 
@@ -201,17 +339,29 @@ function firstAuthor(raw) {
   return pyStrip(pyStr(parsed.value))
 }
 
-function loadPdfSourceLabels(db, corpusId) {
+// Labels for the given (stripped) keys only. The stored key gets the same
+// normalization in JS (str.strip(), as the script does), so the read is the
+// corpus's rows (a primary-key range when scoped) in rowid order, today's scan
+// order: when two padded keys normalize alike, the same row wins (last set).
+function loadPdfSourceLabels(db, corpusId, keys) {
   const labels = new Map()
-  if (!tableExists(db, 'ingest_source_metadata')) return labels
-  const rows = db.prepare(`
+  if (!keys.size || !tableExists(db, 'ingest_source_metadata')) return labels
+  const rows = corpusId === null || corpusId === undefined
+    ? db.prepare(`
         SELECT corpus_id, ingest_source, title, authors, source_pdf
         FROM ingest_source_metadata
         WHERE (? IS NULL OR corpus_id = ?)
+        ORDER BY rowid
   `).all(corpusId, corpusId)
+    : db.prepare(`
+        SELECT corpus_id, ingest_source, title, authors, source_pdf
+        FROM ingest_source_metadata
+        WHERE corpus_id = ?
+        ORDER BY rowid
+  `).all(corpusId)
   for (const row of rows) {
     const key = pyStrip(strOrEmpty(row.ingest_source))
-    if (!key) continue
+    if (!key || !keys.has(key)) continue
     let label = pyOr(row.title, pyTruthy(row.source_pdf) ? pathStem(pyStr(row.source_pdf)) : '', key)
     const author = firstAuthor(row.authors)
     if (author) label = `${label} — ${author}`
@@ -221,10 +371,18 @@ function loadPdfSourceLabels(db, corpusId) {
   return labels
 }
 
-function loadSearchSourceLabels(db) {
+// A search key in canonical integer form binds as a JSON number, so it meets
+// the INTEGER id; any other text binds as itself (it can only match a row
+// whose pyStr(id) is that text, which the map lookup decides as before).
+const INTEGER_TEXT = /^-?(?:0|[1-9][0-9]*)$/
+const searchKeyParam = (key) => (INTEGER_TEXT.test(key) && Number.isSafeInteger(Number(key)) ? Number(key) : key)
+
+function loadSearchSourceLabels(db, keys) {
   const labels = new Map()
-  if (!tableExists(db, 'search_runs')) return labels
-  for (const row of db.prepare('SELECT id, query FROM search_runs').all()) {
+  if (!keys.size || !tableExists(db, 'search_runs')) return labels
+  const rows = db.prepare('SELECT id, query FROM search_runs WHERE id IN (SELECT value FROM json_each(?))')
+    .all(JSON.stringify([...keys].map(searchKeyParam)))
+  for (const row of rows) {
     labels.set(pyStr(row.id), pyOr(row.query, `Search #${pyStr(row.id)}`))
   }
   return labels
@@ -232,21 +390,31 @@ function loadSearchSourceLabels(db) {
 
 const pdfLabel = (labels, corpusId, key) => pyOr(labels.get(labelKey(corpusId, key)), labels.get(labelKey(null, key)))
 
-function loadSeedProvenance(db, corpusId, pdfLabels, searchLabels) {
-  const provenance = new Map()
-  if (!tableExists(db, 'seed_candidates_in_corpus')) return provenance
+// The newest seed marker of each given work (first wins; of equal marked_at
+// the later-inserted row, as in corpus_list.py). Labels are added afterwards,
+// once the pdf and search keys the markers name are loaded.
+function loadSeedMarkers(db, corpusId, workIds) {
+  const markers = new Map()
+  if (!workIds.length || !tableExists(db, 'seed_candidates_in_corpus')) return markers
   const rows = db.prepare(`
         SELECT work_id, source_type, source_key, marked_at
         FROM seed_candidates_in_corpus
         WHERE corpus_id = ?
           AND work_id IS NOT NULL
-        ORDER BY marked_at DESC
-  `).all(corpusId)
+          AND work_id IN (SELECT value FROM json_each(?))
+        ORDER BY marked_at DESC, rowid DESC
+  `).all(corpusId, JSON.stringify(workIds))
   for (const row of rows) {
     const workId = pyInt(row.work_id)
-    if (!workId || provenance.has(workId)) continue
-    const sourceType = pyStrip(strOrEmpty(row.source_type)).toLowerCase()
-    const sourceKey = pyStrip(strOrEmpty(row.source_key))
+    if (!workId || markers.has(workId)) continue
+    markers.set(workId, { sourceType: pyStrip(strOrEmpty(row.source_type)).toLowerCase(), sourceKey: pyStrip(strOrEmpty(row.source_key)) })
+  }
+  return markers
+}
+
+function labelSeedProvenance(markers, corpusId, pdfLabels, searchLabels) {
+  const provenance = new Map()
+  for (const [workId, { sourceType, sourceKey }] of markers) {
     let label
     if (sourceType === 'pdf') label = pyOr(pdfLabel(pdfLabels, corpusId, sourceKey), sourceKey)
     else if (sourceType === 'search') label = pyOr(searchLabels.get(sourceKey), `Search #${sourceKey}`)
@@ -254,6 +422,30 @@ function loadSeedProvenance(db, corpusId, pdfLabels, searchLabels) {
     provenance.set(workId, { source_type: sourceType, source_key: sourceKey, source_label: label })
   }
   return provenance
+}
+
+// The label lookups sourceLabelForWork needs for `rows` (the page, or the whole
+// filtered set for the seed sort): their markers first, then the pdf and
+// search keys the rows and markers name. Keys are collected for every path a
+// row could take, a superset of the one sourceLabelForWork picks.
+function loadLabelLookups(db, corpusId, rows) {
+  const workIds = [...new Set(rows.map((row) => pyInt(row.id)).filter(Boolean))]
+  const markers = loadSeedMarkers(db, corpusId, workIds)
+  const pdfKeys = new Set()
+  const searchKeys = new Set()
+  for (const row of rows) {
+    const originKey = pyStrip(strOrEmpty(row.origin_key))
+    if (originKey.startsWith('search:')) searchKeys.add(originKey.slice('search:'.length))
+    else if (originKey) pdfKeys.add(originKey)
+    if (row.run_id !== null && row.run_id !== undefined) searchKeys.add(pyStr(row.run_id))
+  }
+  for (const { sourceType, sourceKey } of markers.values()) {
+    if (sourceType === 'pdf') pdfKeys.add(sourceKey)
+    else if (sourceType === 'search') searchKeys.add(sourceKey)
+  }
+  const pdfLabels = loadPdfSourceLabels(db, corpusId, pdfKeys)
+  const searchLabels = loadSearchSourceLabels(db, searchKeys)
+  return { pdfLabels, searchLabels, provenance: labelSeedProvenance(markers, corpusId, pdfLabels, searchLabels) }
 }
 
 function sourceLabelForWork(row, corpusId, { pdfLabels, searchLabels, provenance }) {
@@ -357,8 +549,9 @@ function readCorpus(db, { corpusId = null, limit = 200, offset = 0, q = '', sort
     where.push('cw.corpus_id = ?')
     params.push(corpusId)
   }
+  const hasKeys = tableExists(db, 'work_sort_keys')
   if (needle) {
-    where.push('instr(dt_corpus_search_text(w.title, w.authors, w.source), ?) > 0')
+    where.push(`instr(${storedKey(hasKeys, 'search_text', 'dt_corpus_search_text(w.title, w.authors, w.source)')}, ?) > 0`)
     params.push(needle)
   }
   const fromOf = (terms) => `FROM works w ${scoped ? 'JOIN corpus_works cw ON cw.work_id = w.id' : ''} ${terms.length ? `WHERE ${terms.join(' AND ')}` : ''}`
@@ -374,8 +567,9 @@ function readCorpus(db, { corpusId = null, limit = 200, offset = 0, q = '', sort
   let statusCounts = {}
   let total = 0
   if (needle) {
-    // The q filter runs through the dt_corpus_search_text UDF on every row, so
-    // the filtered counts need their own GROUP BY over the filtered rows.
+    // The q filter is a per-row test (the stored search key, or the
+    // dt_corpus_search_text UDF for a stale row), so the filtered counts need
+    // their own GROUP BY over the filtered rows.
     for (const row of db.prepare(`SELECT ${STATUS_SQL} AS status, COUNT(*) AS n ${countFrom} GROUP BY 1`).all(...params)) {
       statusCounts[row.status] = row.n
       total += row.n
@@ -391,10 +585,8 @@ function readCorpus(db, { corpusId = null, limit = 200, offset = 0, q = '', sort
   const direction = colon === -1 ? '' : rawSort.slice(colon + 1)
   const reverse = direction !== 'asc'
 
-  const pdfLabels = loadPdfSourceLabels(db, scoped ? corpusId : null)
-  const searchLabels = loadSearchSourceLabels(db)
-  const provenance = loadSeedProvenance(db, scoped ? corpusId : null, pdfLabels, searchLabels)
-  const lookups = { pdfLabels, searchLabels, provenance }
+  const labelCorpus = scoped ? corpusId : null
+  let lookups
 
   const columns = `w.id, w.title, w.authors, w.year, ${addedSql} AS added_at, w.source, w.publisher, w.type,
     w.origin_type, w.origin_key, w.run_id, w.source_pdf, w.metadata_source, ${STATUS_SQL} AS status,
@@ -406,6 +598,9 @@ function readCorpus(db, { corpusId = null, limit = 200, offset = 0, q = '', sort
     // JS over the filtered set's provenance columns and only the page is
     // fetched in full.
     const light = db.prepare(`SELECT w.id, w.origin_type, w.origin_key, w.run_id, w.source_pdf, w.metadata_source, w.source ${from}`).all(...params)
+    // The sort key is the label, so the lookups cover the whole filtered set
+    // (a superset of the page), read once for this request.
+    lookups = loadLabelLookups(db, labelCorpus, light)
     const keyed = light.map((row) => ({ id: row.id, key: strOrEmpty(sourceLabelForWork(row, corpusId, lookups).source_label).toLowerCase() }))
     keyed.sort((a, b) => {
       const byKey = comparePyStrings(a.key, b.key)
@@ -426,7 +621,7 @@ function readCorpus(db, { corpusId = null, limit = 200, offset = 0, q = '', sort
       rows = ids.map((id) => byId.get(id)).filter(Boolean)
     }
   } else {
-    const key = sortExpression(column, addedSql)
+    const key = sortExpression(column, addedSql, hasKeys)
     const dir = reverse ? 'DESC' : 'ASC'
     // Every non-corpus page term (q, stage); the corpus term is first when scoped.
     const rest = pageWhere.slice(scoped ? 1 : 0).map((t) => ` AND ${t}`).join('')
@@ -465,6 +660,7 @@ function readCorpus(db, { corpusId = null, limit = 200, offset = 0, q = '', sort
       sql = `SELECT ${columns} ${from} ORDER BY ${key ? `${key} ${dir}` : `${YEAR_SQL} DESC`}, w.id DESC`
     }
     rows = db.prepare(`${sql} LIMIT ? OFFSET ?`).all(...args, pageLimit, pageOffset)
+    lookups = loadLabelLookups(db, labelCorpus, rows)
   }
 
   const items = rows.map((row) => {
