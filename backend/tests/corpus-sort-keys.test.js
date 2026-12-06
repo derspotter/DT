@@ -574,6 +574,36 @@ describe('startWorkSortKeyRefresh', () => {
     }
   })
 
+  test('a busy batch between failures does not reset the backoff (final re-review)', () => {
+    const { db } = buildDb(5, { refresh: false })
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => {})
+    const codes = ['SQLITE_READONLY', 'SQLITE_READONLY', 'SQLITE_BUSY', 'SQLITE_READONLY']
+    const proto = Object.getPrototypeOf(db.prepare('SELECT 1'))
+    const originalRun = proto.run
+    proto.run = function (...args) {
+      if (this.database === db && /^BEGIN IMMEDIATE/i.test(this.source) && codes.length) {
+        const error = new Error('injected')
+        error.code = codes.shift()
+        throw error
+      }
+      return originalRun.apply(this, args)
+    }
+    jest.useFakeTimers()
+    const job = startWorkSortKeyRefresh(db)
+    try {
+      while (codes.length) jest.runOnlyPendingTimers()
+      const lines = errors.mock.calls.map((call) => call.join(' '))
+      expect(lines).toHaveLength(3)
+      expect(lines[2]).toContain('repeat 3')
+      expect(lines[2]).not.toMatch(/\n\s+at /)
+    } finally {
+      job.stop()
+      proto.run = originalRun
+      errors.mockRestore()
+      db.close()
+    }
+  })
+
   test('stop() cancels the pending batch', () => {
     const { db } = buildDb(10, { refresh: false })
     jest.useFakeTimers()

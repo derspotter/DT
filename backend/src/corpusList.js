@@ -339,7 +339,8 @@ export function startWorkSortKeyRefresh(db, { pollMs = 5000 } = {}) {
     let result
     try {
       result = refreshWorkSortKeys(db)
-      failures = 0
+      // Only a batch that actually ran resets the backoff; a busy one did nothing.
+      if (!result.busy) failures = 0
     } catch (error) {
       failed('refresh', error)
       result = { updated: 0, busy: false, remaining: false }
