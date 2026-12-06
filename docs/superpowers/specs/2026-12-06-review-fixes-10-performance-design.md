@@ -151,6 +151,12 @@ and hidden files, D8's pending-window recovery and duplicate scope, D9's limiter
 exception type, and D3's scan. The rulings are folded in, marked **controller ruling (pre-flight
 3)**; one finding (producer writes through symlinks) is rejected with its reason in D7.
 
+Codex pre-flight 4 (`spec-preflight-4.md`, same folder): every finding accepted, marked
+**controller ruling (pre-flight 4)**. D8 is rewritten around an idempotent POST, which replaces
+the earlier duplicate (409) and "unknown means never enqueued" rules; D7's checks move before
+`readdir` and enqueue; D9 closes the redirect, refill and billable-quota gaps; D3's test fixture
+and assertions match the design.
+
 ## Decisions
 
 ### Backend reads
@@ -277,11 +283,14 @@ normalization and tie-break: controller ruling (pre-flight 2).**
   labels, plus two `ingest_source_metadata` rows of one corpus whose keys (`k` and ` k `) normalize
   to the same value with different titles; golden cases (default, `seed:asc`, `seed:desc`, with
   `q`) pin the padded match, the padded-duplicate winner and the later-inserted marker in both
-  implementations. `EXPLAIN QUERY PLAN` of the scoped PDF-label query shows a search on the
-  primary key (`corpus_id=?`), not a scan. With `db.prepare` wrapped and 1,000 extra
-  `search_runs` rows and 1,000 extra markers in another corpus, a 5-row page's label statements
-  return at most the page's keys (counted from the wrapped `.all` results; on `5260a9e` the
-  `search_runs` read returns every row). The seed-sort golden cases (both directions, with `q`,
+  implementations. The fixture's `ingest_source_metadata` gets the production key,
+  `PRIMARY KEY (corpus_id, ingest_source)` (`app.js:921-934`), and `EXPLAIN QUERY PLAN` of the
+  scoped PDF-label query shows an index search with `corpus_id=?`, not a scan (controller ruling,
+  pre-flight 4). With `db.prepare` wrapped and 1,000 extra `search_runs` rows and 1,000 extra
+  markers in another corpus, a 5-row page's search-label and marker statements return at most the
+  page's keys and the returned works' markers (counted from the wrapped `.all` results; on
+  `5260a9e` the `search_runs` read returns every row). The PDF-label query is not in that count:
+  by design it returns the scoped corpus's metadata rows and filters them in JS. The seed-sort golden cases (both directions, with `q`,
   paged) stay equal to the script.
 
 **D4. A fixed set of cached statements on the hot paths (BE-35), controller call on scope;
@@ -394,12 +403,17 @@ controller ruling (pre-flight 2).**
   creates the leaf itself, `get_bib_pages.py:314-320`), symlinked PDFs inside a valid directory (the
   scraper's recursive glob follows them, `APIscraper_v2.py:1048-1049`) and a symlinked sidecar
   (Node reads it, `app.js:4682`, `:4763`). So:
-  - **Node, before spawning:** new `checkArtifactPath(root, target)`. It walks the components of
+  - **Node, in the route, before `readdir` and enqueue (controller ruling, pre-flight 4):** right
+    after the authorization checks and the `corpora/` initialization, the route selects the
+    directories (the corpus page directory, or the reuse directory by the reuse rule below), checks
+    them with `checkArtifactPath`, and only then runs today's existence and `readdir` checks
+    (`app.js:4508-4514`) and enqueues. The task receives the checked paths and never rebuilds them,
+    so a failed check answers its 404 before the `202`, before the page-count child and before any
+    Gemini upload. New `checkArtifactPath(root, target)`. It walks the components of
     `target` below `root`; every component that exists must be a real directory by `fs.lstatSync`
     (not a symlink); the deepest existing ancestor's `fs.realpathSync` must be strictly inside
     `fs.realpathSync(root)` (`startsWith(rootReal + path.sep)`, never equal). It runs on the
-    `--output-dir` and the page directory before `get_bib_pages.py`, and on the reuse directory
-    before the scraper. `ensureInsideDirectory` (`app.js:1455-1459`, lexical, accepts the root) is
+    `--output-dir`, the page directory and the reuse directory. `ensureInsideDirectory` (`app.js:1455-1459`, lexical, accepts the root) is
     not used for artifacts. A failed check answers 404 with today's text before any child starts.
   - **Node, sidecar:** `source_metadata.json` is read only when `fs.lstatSync` shows a regular
     file (not a symlink); otherwise it is treated as absent, with today's "not found" log line.
@@ -465,116 +479,136 @@ controller ruling (pre-flight 2).**
     three); `.hidden.pdf` and `.cache/d.pdf` are skipped, and `z/e.pdf` comes after `a.pdf`
     (sorted full paths).
 
-**D8. Extraction attempt ids shared by the request, the reply and the events (FE-73), controller
-ruling (pre-flight 1); delivery, duplicates and pending POSTs: controller ruling (pre-flight 2).**
+**D8. Idempotent extraction attempts, shared by the request, the reply and the events (FE-73),
+controller ruling (pre-flight 1); delivery: pre-flight 2; user scoping: pre-flight 3; idempotent
+POST, eviction and reconnect placement: controller ruling (pre-flight 4).**
 - **Attempt id.** Each click on **Extract** makes an opaque id (`crypto.randomUUID()`).
   `extractBibliography(filename, { corpusId, attemptId })` (`frontend/src/lib/api.js:293`) sends it
   in the body. The route (`app.js:4477`) accepts `attemptId` when it is a string (checked first)
-  matching `^[A-Za-z0-9_-]{8,64}$` (else `400 { error: 'Invalid attemptId' }`; absent is allowed
-  and means none, for old clients). Duplicates are scoped to the initiating user (controller
-  ruling, pre-flight 3): the server map is keyed by `userId` + attempt id, and only an id this
-  user already used answers `409 { error: 'Duplicate attemptId' }`, before anything is enqueued;
-  another user's id is never detectable. The `202` body echoes
-  `attempt_id`, and the structured `started` and `done` events (`sendEvent`, `:4532`, `:4552`)
-  carry `attempt_id`. Text log lines are unchanged.
+  matching `^[A-Za-z0-9_-]{8,64}$`; else `400 { error: 'Invalid attemptId' }`. An absent id is
+  allowed and means none (old clients; such runs get no attempt entry). The `202` body carries
+  `attempt_id` and `state`, and the structured `started` and `done` events (`sendEvent`, `:4532`,
+  `:4552`) carry `attempt_id`. Text log lines are unchanged.
+- **One server map, keyed by user and attempt.** In `createApp`:
+  `attempts`, a `Map` from the key `userId:attemptId` to `{ corpusId, filename, state, at }`, `state` one of
+  `queued`, `running`, `success`, `failed`, set at enqueue, at `started` and at `done`. It serves
+  the idempotent POST and the status GET; another user's id is never visible.
+- **Idempotent POST (controller ruling, pre-flight 4).** After the authorization, filename,
+  ownership and artifact checks (D7), the handler looks up `(user, attemptId)` and inserts it in
+  the same synchronous step, before enqueue:
+  - **new id:** insert `{ state: 'queued' }`, enqueue, answer `202 { attempt_id, state: 'queued' }`;
+  - **known id, same corpus and file:** never enqueue again; answer
+    `202 { attempt_id, state: <current state> }`;
+  - **known id, other corpus or file:** `409 { error: 'attemptId already used' }`, nothing enqueued.
+  So a retried POST is always safe, whatever happened to the first one.
+- **Eviction never forgets a live run (controller ruling, pre-flight 4).** At most 1,000 entries.
+  On insert, terminal entries (`success`, `failed`) older than 24 h are dropped, then, if still
+  full, the oldest terminal entries. `queued`/`running` entries are never evicted. If the cap is
+  full of active entries, the new attempt answers `429 { error: 'Too many extractions in progress' }`
+  before enqueue. A backend restart empties the map; extractions do not survive a restart either.
+- **Status GET.** `GET /api/extract-bibliography/attempts/:attemptId` (`requireAuthMiddleware`)
+  reads `(caller, attemptId)` and answers `{ state }` when the entry exists and the caller can
+  still read its corpus (`resolveCorpusRole`); otherwise `{ state: 'unknown' }`.
 - **Attempt frames go to the initiating user only.** `broadcastEvent(payload)`
   (`logSocket.js:111-114`) gains an optional target: an extraction event that carries
   `attempt_id` also carries the initiator's `user_id` server-side, and `deliver` sends it only to
-  sockets of that user (still subject to `canReceive`); `user_id` is removed from the frame before
-  sending. Other corpus members no longer receive attempt-bearing extraction frames; events
-  without an attempt id (old clients) keep today's corpus delivery.
-- **Server-side attempt status, for missed events.** A zero-yield or failed run leaves no
-  ingest row, so the ingest-runs poll cannot reveal it. The lightest recovery is an in-memory map
-  in `createApp`: `attemptId → { userId, corpusId, filename, state, at }`, `state` one of
-  `queued`, `running`, `success`, `failed`, set at enqueue, at `started` and at `done`; at most
-  1,000 entries, oldest dropped first, entries older than 24 h dropped on access. New
-  `GET /api/extract-bibliography/attempts/:attemptId` (`requireAuthMiddleware`) looks the id up
-  under the caller's own user id only and answers `{ state }` when the entry exists and the
-  caller can still read its corpus (`resolveCorpusRole`); otherwise, and for an unknown id,
-  `{ state: 'unknown' }` (no 403/404, so it confirms nothing). A backend restart empties it;
-  extractions do not survive a restart either.
+  that user's sockets (still subject to `canReceive`); `user_id` is removed from the frame before
+  sending. Events without an attempt id keep today's corpus delivery.
 - **Client map.** A module-level `extractionAttempts = new Map()` in `App.svelte`, key
-  `${authUser.id}:${corpusId}:${backendFilename}`, value `{ attemptId, status, message }`. Sign-out
-  (`sessionEpoch` bump, `:1992`, `:2011`) clears it.
-- **Who may change upload status.** Only three inputs, all matched by attempt id:
-  1. the reply of `extractForItem` (`:2722`): updates the entry only if `entry.attemptId` is its
-     own id; it replaces the `corpusScopeEpoch` drop (`stale()`, `:2730`) with this match, so after
-     A→B→A the reply still lands; the session check stays;
-  2. structured events (`handleExtractionFrame`, `:4509-4547`): an event updates an entry only when
-     its `attempt_id` equals the entry's id for `(user, event.corpus_id, filename)`. An event with
-     no matching entry (another tab, an older attempt, a run without an attempt id) changes no
-     entry and no row status: there is no cross-tab adoption;
-  3. the status endpoint (below), whose reply applies only if the entry still holds the same
-     attempt id and is not terminal.
+  `${authUser.id}:${corpusId}:${backendFilename}`, value
+  `{ attemptId, status, message, resolved, checkDeferred }`. Sign-out (`sessionEpoch` bump,
+  `:1992`, `:2011`) clears it.
+- **Resolved vs unresolved.** An attempt is unresolved from the click until a POST or GET returns
+  a definite answer: a `202` with a state, a status reply `queued`/`running`/`success`/`failed`, or
+  a definite refusal of the POST (any 4xx: 400, 401, 403, 404, 409, 429), which proves nothing was
+  enqueued. While unresolved the row shows `extracting` and **Extract** is disabled. **`unknown`
+  never resolves an unresolved attempt**: the POST may still be on its way to the server.
+- **Ambiguous POST failures are retried with the same id (controller ruling, pre-flight 4).** A POST
+  that ends without a definite answer (no HTTP status: network error, timeout, aborted fetch; or a
+  gateway/server status 500, 502, 503, 504) is sent again with the **same** attempt id, with
+  backoff (2 s, 5 s, 10 s, then every 30 s) for as long as the page session lives. Thanks to the
+  idempotent POST a retry either starts the run once or reports the running attempt's state; it
+  never starts a second paid run. A failing status GET also leaves the attempt as it is.
+- **Who may change upload status.** Only, and only for an entry holding the same attempt id:
+  1. the POST reply (first send or retry) of `extractForItem` (`:2722`); this replaces the
+     `corpusScopeEpoch` drop (`stale()`, `:2730`), so after A→B→A the reply still lands; the
+     session check stays;
+  2. structured events (`handleExtractionFrame`, `:4509-4547`) whose `attempt_id` equals the
+     entry's id for `(user, event.corpus_id, filename)`; an event with no matching entry changes
+     nothing (no cross-tab adoption);
+  3. a status reply (below).
   The text-log handler `updateExtractionProgressFromLog` (`:1127-1330`) stops changing upload
   status: its `updateUploadByBackendFilename` call (`:1260`) goes; it still drives the progress
   bar.
-- **Pending POST.** From the click until the POST settles, the entry has `pending: true` and the
-  row shows `extracting` with **Extract** disabled. While `pending` is true, restore and log
-  reconnect send no status request (the server may not have enqueued it yet, and would answer
-  `unknown`). A POST answered with an HTTP error status (4xx/5xx) makes the entry `failed` with the
-  error text.
-- **Pending-window recovery (controller ruling, pre-flight 3).** If a restore or a log reconnect
-  skipped the status check because the POST was pending, the entry records `checkDeferred: true`,
-  and once the `202` arrives one status check runs (applied under the usual same-attempt,
-  non-terminal rule), so a `done` missed during the pending window is still recovered. After an
-  ambiguous transport failure (no HTTP status: network error, aborted fetch), the entry stays busy
-  and the same status check runs before **Extract** is enabled: `queued`/`running` keep the row
-  busy, `success`/`failed` apply, `unknown` (never enqueued) makes it `failed` with the transport
-  error text. A lost response therefore never enables a second paid run.
-- **Terminal wins.** Once an entry is `extracted` or `failed` for an attempt id, nothing later for
-  that id changes it: not a `202` that arrives after its `done`, and not a status reply
-  (`queued`/`running`/`unknown`) that was in flight when the `done` event arrived.
+- **Terminal wins.** Once an entry is `extracted` or `failed`, nothing later for that id changes
+  it: not a `202` or retry reply, and not a status reply that was in flight when the `done` event
+  arrived.
 - **Visible row.** An entry change updates the visible row (by `backendFilename`) only when the
   entry's user is the signed-in user and its corpus equals `currentCorpusId` exactly (numbers;
-  `null` matches only `null`). Nothing else writes rows of other corpora, and no path writes
-  another corpus's `localStorage` key.
-- **Restore.** `restoreStoredUploads` overlays the restored corpus's entries onto its rows by
-  `backendFilename`. A non-terminal entry sets `extracting`/`queued` (so **Extract** stays
-  disabled, `:5041`) and, unless its POST is still pending, triggers one
-  `GET …/attempts/:attemptId`. The reply is applied only if the entry still holds that attempt id
-  and is not terminal: `success`/`failed` apply as terminal, `queued`/`running` keep the row busy,
-  `unknown` drops the entry and leaves the row idle (Extract enabled). A terminal entry sets the row's status and message, then
+  `null` matches only `null`). No path writes rows of other corpora or another corpus's
+  `localStorage` key.
+- **Status checks, for missed events.** A zero-yield or failed run leaves no ingest row, so the
+  ingest-runs poll cannot reveal it; the status GET does. It runs for a non-terminal entry of the
+  shown corpus:
+  - on restore (`restoreStoredUploads`), after overlaying the entry (non-terminal: `extracting`/
+    `queued`, **Extract** disabled, `:5041`);
+  - on log reconnect, inside the socket's `onopen` handler after its identity guard
+    (`if (logsSocket !== ws) return`, `App.svelte:4583-4584`), so a `done` emitted before the
+    socket opened is caught by the GET and one emitted after it by the socket (controller ruling,
+    pre-flight 4);
+  - while the attempt is unresolved, neither runs; the entry records `checkDeferred: true`, and one
+    GET follows the POST's `202` (pre-flight 3).
+  A reply applies only to an entry that still holds that attempt id and is not terminal:
+  `success`/`failed` apply as terminal, `queued`/`running` keep the row busy. `unknown` for a
+  resolved attempt (accepted, then lost by a restart, or the caller lost corpus access) drops the
+  entry and leaves the row idle (Extract enabled); for an unresolved attempt it is ignored.
+- **Restore of terminal entries.** A terminal entry sets the row's status and message, then
   `persistStoredUploads()` saves it under the active user and corpus key, and only then the entry
-  is deleted. The same status check runs for the current corpus's non-terminal entries when the
-  log stream reconnects.
+  is deleted.
 - Rejected: writing late replies into the saved row (the reverted F3); an ingest-runs column keyed
-  by attempt (schema change for a frontend gap). Accepted: a page reload forgets the map; rows
-  restored after a reload show idle, as today.
+  by attempt (schema change for a frontend gap); a 409 for any repeated id (pre-flight 3), replaced
+  by the idempotent POST. Accepted: a page reload forgets the map; rows restored after a reload
+  show idle, as today.
 - Tests:
-  - Backend, new `extraction-attempts.test.js` (fake interpreter): the `202` and both events carry
-    the submitted `attempt_id`; an invalid id (and a non-string such as a number or an array)
-    answers 400 and a repeated id from the same user 409, both before enqueue (no child starts);
-    the same id from a second user is accepted (202), and the status endpoint answers each user
-    only about their own; with two members of the corpus connected to the log socket, only the
-    initiator's socket receives the attempt-bearing frames, without `user_id`; the status endpoint
-    answers `queued` → `running` → `failed` for a zero-yield run, `unknown` for another user's id
-    and for an unknown id; the map never exceeds its bound (set small for the test).
+  - Backend, new `extraction-attempts.test.js` (fake interpreter):
+    - the `202` and both events carry the submitted `attempt_id`; an invalid id and a non-string
+      (number, array) answer 400 before enqueue;
+    - idempotency: a second POST with the same id, corpus and file answers `202` with the current
+      state (`queued`, then `running`, then `failed`) and the fake interpreter records exactly one
+      run; the same id with another file answers 409 and starts nothing; the same id from a second
+      user is a separate attempt;
+    - eviction (cap set to 3 for the test): with three `running` attempts a fourth answers 429 and
+      starts nothing; after one finishes, a new attempt evicts the terminal entry, never a running
+      one, and the running ones still answer their state;
+    - the status endpoint answers `queued` → `running` → `failed` for a zero-yield run, and
+      `unknown` for another user's id and for an unknown id;
+    - with two members of the corpus connected to the log socket, only the initiator's socket
+      receives the attempt-bearing frames, without `user_id`.
   - Frontend, `seed-upload.spec.ts` (routed API, two corpora):
-    - Extract in A with the POST held; switch to B; release the reply (`202 started`); back in A
-      the row shows `extracting`, **Extract** is disabled, and the POST ran exactly once (on
-      `5260a9e`: idle row, a second click sends a second POST);
-    - Extract in A with the POST held; switch to B and back to A while the POST is still held:
-      the row shows `extracting`, **Extract** is disabled, no status request is sent; then the POST
-      is released and the row follows its reply;
-    - a status reply held until after the `done` event: the row keeps the terminal state;
+    - Extract in A with the POST held; switch to B; release the reply (`202`); back in A the row
+      shows `extracting`, **Extract** is disabled, and one run was started (on `5260a9e`: idle row,
+      a second click sends a second POST);
+    - Extract in A with the POST held; switch to B and back to A while it is still held: the row
+      is busy, no status request is sent; the POST is then released and the row follows it;
+    - a status GET answering `unknown` while the original POST is still held (not yet enqueued):
+      the row stays busy and **Extract** disabled; the POST is then released and the row follows
+      it;
+    - the POST aborted at the network level, and a 502 after the server accepted the run: the
+      client retries with the same attempt id, the routed server answers the current state, the
+      row stays busy, and one run exists;
     - POST held, log reconnect while held, `done` dropped, then the `202` released: exactly one
       status request follows the `202`, and its `failed` reply shows `Extraction failed`;
-    - POST aborted at the network level after the server enqueued (status endpoint answers
-      `running`): the row stays busy and **Extract** stays disabled; with `unknown` it shows the
-      error and **Extract** is enabled;
-    - a `done` event for A's attempt delivered before its `202`: the row ends `extracted`/`failed`,
-      and the later `202` does not set it back to `extracting`;
-    - with A's `done` missed (no event), returning to A calls the status endpoint once and shows
-      `Extraction failed` for `failed`, an idle row for `unknown`;
+    - a reconnect: the status request is sent only after the routed socket has opened;
+    - a status reply held until after the `done` event, and a `done` before its `202`: the row
+      keeps the terminal state;
+    - with A's `done` missed, returning to A calls the status endpoint once and shows
+      `Extraction failed` for `failed`, an idle row for `unknown` (attempt already resolved);
     - a terminal state restored in A is in A's `localStorage` key afterwards; B's key is byte-equal
       before and after everything A's attempt does;
-    - attempt 1 failed, attempt 2 running: a late event, reply or status reply carrying attempt 1's
-      id leaves the row as attempt 2 set it;
-    - a `started` event with an attempt id this tab did not create changes no row;
+    - attempt 1 failed, attempt 2 running: anything carrying attempt 1's id leaves the row as
+      attempt 2 set it; a `started` event with an id this tab did not create changes no row;
     - a `done` event for corpus A with a file name that B's list also holds leaves B's row
-      unchanged, and a text log line `[extract-status]… done status=failed` for any corpus changes
-      no row status.
+      unchanged, and a text log line `[extract-status]… done status=failed` changes no row status.
 
 ### Python throughput
 
@@ -601,7 +635,11 @@ decision; details: controller ruling (pre-flight 1); stop signal and paging: con
   covered by the stop signal below if a server ever sends it. Moving to cursor paging is not part
   of this phase. Detail and refresh requests are single-page by construction
   (`per-page = len(ids)`, ≤ 100).
-- **Level work.** `_crawl_direction` works level by level (today's BFS levels). For one level:
+- **Level work.** `_crawl_direction` works level by level (today's BFS levels). A crawl runs one
+  direction. A downstream level has two phases: the refresh batches first, then the detail batches,
+  because the candidate union depends on the refreshed parents' `referenced_works` (controller
+  ruling, pre-flight 4: this refresh-to-detail wait is part of the design; a level with no parent
+  to refresh has one phase). An upstream level has one phase. For one level:
   - downstream: parents without `referenced_works` are refreshed with
     `fetch_work_details_batch` (≤ 100 ids each, links on), replacing the per-work
     `fetch_work_by_openalex_id` (`keyword_search.py:375-379`); then the deduped union of all
@@ -609,13 +647,34 @@ decision; details: controller ruling (pre-flight 1); stop signal and paging: con
     in batches of ≤ 100 (links on when `level + 1 < max_depth`). Ranking reads `cited_by_count` or
     `publication_date` from those rows; the separate ranking requests (`_rank_candidate_ids`'s
     `select=id,cited_by_count,publication_date`) go away for the crawl;
-  - upstream: one `fetch_citing_work_ids` per parent, `include_links` when `level + 1 < max_depth`;
-    its rows are the details, so no detail request follows.
+  - upstream: one citing fetch per parent through `_fetch_upstream_candidates`
+    (`keyword_search.py:318-354`), which keeps its wrapper behaviour (controller ruling,
+    pre-flight 4): `citing_works_url`, the requested `sort`, `max_citations = max_related` (or 100),
+    `raise_on_quota=True`, plus `include_links` when `level + 1 < max_depth`. It now returns the
+    rows as well as the ids, deduplicated by normalized OpenAlex id (first row wins), as
+    `_extract_openalex_ids` + `dict.fromkeys` do today. Those rows are the details, so no detail
+    request follows.
+  - **Ordinary batch failures** (controller ruling, pre-flight 4): a detail or refresh batch that
+    fails without a quota error (network error, 5xx after retries, a refused redirect) leaves that
+    batch's ids without rows, as `fetch_referenced_work_details` does today (incomplete, listed in
+    `failed_ids`); ids without rows are not added, as today; the crawl keeps the level's other
+    batches and continues.
+  - **Redirects** (controller ruling, pre-flight 4): crawl refresh and detail batches pass the
+    existing `allow_redirects=False` option (`utils.py:524`), as the citing path does, so every
+    crawl HTTP attempt goes through the post-limiter check; a 3xx is an ordinary batch failure.
+  - **Billable quota** (controller ruling, pre-flight 4): `_is_openalex_lookup_request`
+    (`utils.py:404`) classifies `openalex_id:` filters as lookups, which skips the long-wait quota
+    check for billable requests (`utils.py:586-590`). OpenAlex bills batched id lists. So
+    `openalex_request_json` gets `billable=None` (default: today's classification), and every crawl
+    request passes `billable=True`. A daily-budget `429` whose wait exceeds the cap then sets the
+    stop event and raises `OpenAlexRateLimitExceeded` at once, without sleeping.
 - **One refilled pool.** One `ThreadPoolExecutor(max_workers=8)` per crawl runs every request of
   the level (refresh batches, detail batches, citing lists). The loop waits with
   `concurrent.futures.wait(..., return_when=FIRST_COMPLETED)`, then inspects every completed
-  future for `OpenAlexRateLimitExceeded` **before** it refills; it submits a new request only while
-  fewer than 8 are in flight and no quota error has been seen.
+  future for `OpenAlexRateLimitExceeded` **before** it refills, and checks `stop_event` right
+  before each refill (controller ruling, pre-flight 4: a worker may have set it while its own
+  future has not completed yet); it submits a new request only while fewer than 8 are in flight
+  and the event is clear.
 - **Shared stop signal (controller ruling, pre-flight 2; placement and type: controller ruling,
   pre-flight 3).** One `threading.Event` per crawl. The worker that sees the quota error sets it
   itself: `openalex_request_json` (`utils.py:513`) takes `stop_event=None` and sets the event just
@@ -624,17 +683,17 @@ decision; details: controller ruling (pre-flight 1); stop signal and paging: con
   (`fetch_work_details_batch`, `fetch_citing_work_ids`), before each attempt of the retry loop
   (`utils.py:562`), and again right after `rate_limiter.wait_if_needed(...)` returns and before
   `http.get(...)`, so a worker that was waiting in the limiter when another hit quota sends
-  nothing. Redirects stay as they are: the citing path refuses them (`allow_redirects=False`), so
-  every HTTP attempt passes the post-limiter check. A set event raises the existing
+  nothing. Every crawl request refuses redirects (above), so every HTTP attempt passes the
+  post-limiter check. A set event raises the existing
   `OpenAlexRateLimitExceeded` (no new type); the citing helper attaches the rows it has through
   its existing `partial` path (`OpenAlexScraper.py:224`), and `_quota_partial`, `_citing_metadata`
   and `_details_after_quota` keep them as today. Callers that pass no event behave as today.
 - After the stop, the crawl waits for the requests already in flight, keeps their results and
   partials, applies the level and stops with `quota_exhausted`.
-- **Disclosed bound** (controller ruling, pre-flight 3): once the event is set, the only HTTP
-  attempts that can still reach OpenAlex are those already admitted past the post-limiter check
-  at that moment: at most 7 (the other in-flight requests), at most 1 credit each (pure filter
-  requests). No in-flight request starts another page or retry. 8 is today's cap in
+- **Disclosed bound** (controller ruling, pre-flight 3; counted from admission, pre-flight 4):
+  an attempt is admitted when it passes the post-limiter check. Once the event is set, the only
+  HTTP attempts that can still reach OpenAlex are those admitted before that moment: at most 7
+  (one per other in-flight request), at most 1 credit each (pure filter requests). No in-flight request starts another page or retry. 8 is today's cap in
   `fetch_referenced_work_details`; the global OpenAlex rate limiter still gates every request. A
   barrier remains only between levels.
 - **Order.** After the level's requests, parents are applied in queue order. Within a parent:
@@ -654,8 +713,11 @@ decision; details: controller ruling (pre-flight 1); stop signal and paging: con
   upstream one citing list (and its pages) per parent, as today, and no detail requests.
 - `_collect_candidate_ids`, `_rank_candidate_ids` and `seed_expand.py` stay as they are (seed
   expansion handles one seed per call).
-- User-visible: the same expanded works and counts, in a deterministic order; a 200-seed depth-1
-  expansion makes a few parallel requests instead of 400+ sequential ones.
+- User-visible: the same expanded works and counts, in a deterministic order. A 200-seed depth-1
+  downstream expansion makes a few batched requests (`ceil(refreshed / 100)` then
+  `ceil(unique candidates / 100)`) instead of 400+ sequential ones. A 200-seed depth-1 upstream
+  expansion still makes one citing request per seed (200), now up to 8 at a time instead of one
+  at a time, and no detail requests (controller ruling, pre-flight 4: example corrected).
 - Tests, new `dl_lit_project/tests/test_keyword_expansion_batching.py` (the session's `get`
   replaced by a recorder that answers from a dict of fake works and honours `per-page`):
   - downstream, depth 1, three parents with 60 referenced ids each (150 unique),
@@ -678,6 +740,15 @@ decision; details: controller ruling (pre-flight 1); stop signal and paging: con
     was about to retry (a 503 on its first attempt) makes no second attempt;
   - a citing `next_page` on a foreign host is still refused, and a 3xx is still not followed, with
     the stop event passed;
+  - redirects and refill (controller ruling, pre-flight 4): a detail batch answered with a 3xx is
+    not followed, leaves that batch's ids without rows and the crawl continues with the other
+    batches; a worker that sets the stop event and is then held before its future completes: the
+    coordinator, woken by another successful future, submits nothing new;
+  - billable quota: a detail batch answered `429` with a daily-budget reset beyond the wait cap
+    raises at once (no `time.sleep` call), sets the event, and no further request is submitted;
+  - upstream wrapper: the citing request carries the requested `sort` and the `max_related` cap,
+    and two citing rows with the same normalized id (`W5` and `https://openalex.org/W5`) yield
+    one item;
   - a worker held inside the limiter (a fake `wait_if_needed` that blocks on an event) while
     another request raises quota: once released, the held worker makes no `http.get` call and
     raises `OpenAlexRateLimitExceeded`; the event was set by the failing worker before the crawl
@@ -873,10 +944,12 @@ id to the extraction route that Task 3 changes). Tasks 5 and 6 both edit
   and the deepest existing ancestor strictly inside the root, before any child starts; the sidecar
   read only as a regular file; the Python walk skips symlinks; `corpora/` never reused as legacy;
   every success path counts corpus-scoped rows.
-- D8: attempt ids gate every status change; attempt frames reach only the initiator; duplicate ids
-  refused before enqueue; no adoption of foreign attempts; a pending POST keeps the row busy and
-  sends no status request; terminal beats acks and status replies; exact corpus match; no path
-  writes another corpus's `localStorage`; the status endpoint confirms nothing about others'
+- D8: the POST is idempotent per `(user, attemptId)` and the lookup-and-insert is one synchronous
+  step before enqueue; active entries are never evicted, and a full cap of active entries refuses
+  before enqueue; an unresolved attempt stays busy, `unknown` never resolves it, and ambiguous
+  failures retry with the same id; attempt frames reach only the initiator; no adoption of foreign
+  attempts; terminal beats replies; exact corpus match; the reconnect check runs in `onopen`; no
+  path writes another corpus's `localStorage`; the status endpoint confirms nothing about others'
   attempts.
 - D9: `per-page` equals the batch length; fields carried through; at most 8 in flight; completed
   futures inspected before each refill; the stop event set by the failing worker and checked
@@ -943,7 +1016,8 @@ id to the extraction route that Task 3 changes). Tasks 5 and 6 both edit
   a regular file; the Python PDF walk uses `os.walk(followlinks=False)` and skips symlinked files.
   Tests: a missing leaf under a symlinked parent, a symlinked PDF inside a valid directory.
 - **D8, ruling (pre-flight 2):** attempt-bearing frames go only to the initiating user; no
-  unsolicited cross-tab adoption; duplicate attempt ids answer 409 before enqueue; the row stays
+  unsolicited cross-tab adoption; duplicate attempt ids answer 409 before enqueue (superseded in
+  pre-flight 4 by the idempotent POST); the row stays
   busy while its POST is pending; a status reply applies only to the same current attempt, and
   terminal states win over it; an A→B→A test with the POST still held.
 - **D9, ruling (pre-flight 2):** a shared stop event checked before each page and each retry;
@@ -964,9 +1038,30 @@ id to the extraction route that Task 3 changes). Tasks 5 and 6 both edit
   in the leaf (nothing in the app can create one; a planted symlink needs server shell access).
 - **D8, rulings (pre-flight 3):** one deferred status check after the `202` when restore or
   reconnect skipped it; after a transport failure without HTTP status, the same check before
-  **Extract** is re-enabled; duplicates scoped to the initiating user; `attemptId` must be a string
-  before the pattern check.
+  **Extract** is re-enabled (superseded in pre-flight 4: retry with the same id); duplicates scoped
+  to the initiating user; `attemptId` must be a string before the pattern check.
 - **D9, rulings (pre-flight 3):** the worker that sees quota sets the event; the event is checked
   again after `wait_if_needed` and before `http.get`; the bound is at most 7 attempts already
   admitted at that boundary; a limiter-held test; `OpenAlexRateLimitExceeded` reused with partials
   through `partial`, no `OpenAlexQuotaStop`.
+- **D3, ruling (pre-flight 4):** the fixture carries the production `(corpus_id, ingest_source)`
+  key and the plan test asserts a `corpus_id=?` index search; the page-key row count covers search
+  labels and returned-work markers only.
+- **D7, ruling (pre-flight 4):** path validation and reuse selection run right after authorization
+  and the `corpora/` initialization, before `readdir` and enqueue; the task receives the checked
+  paths.
+- **D8, ruling (pre-flight 4):** the POST is idempotent per `(userId, attemptId)`: a repeat with
+  the same id never enqueues again and answers the current state (same id with another corpus or
+  file: 409). Ambiguous failures (no status, timeout, 500/502/503/504) retry with the same id; an
+  attempt stays unresolved and busy until a POST or GET returns a definite state, and `unknown`
+  never resolves it. One map keyed by `(userId, attemptId)`; active entries are never evicted
+  (terminal ones first); a cap full of active entries answers 429 before enqueue, pinned by the
+  small-cap test. The reconnect check runs in the socket's `onopen` after its identity guard. The
+  earlier 409-for-any-duplicate and "unknown means not enqueued" rules are removed.
+- **D9, ruling (pre-flight 4):** crawl refresh and detail batches refuse redirects; `stop_event` is
+  checked right before each refill; the 7-attempt bound counts from admission at the post-limiter
+  check; crawl requests are billable, so a daily-budget 429 sets the event and raises before
+  sleeping (tested); `_fetch_upstream_candidates` keeps its sort, `max_citations`,
+  `raise_on_quota=True` and normalized-id dedup; a non-quota batch failure leaves that batch
+  incomplete while the crawl continues; the 200-seed example distinguishes downstream from
+  upstream, and the refresh-to-detail wait is documented.
