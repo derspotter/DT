@@ -146,6 +146,11 @@ Codex pre-flight 2 (`spec-preflight-2.md`, same folder) found D1–D11's earlier
 except D7's symlink boundary and D9's quota stop, and raised new points on D1, D3, D6, D7, D8, D9,
 D10 and D11. The controller's rulings are folded in, marked **controller ruling (pre-flight 2)**.
 
+Codex pre-flight 3 (`spec-preflight-3.md`, same folder) raised D7's fresh root, producer writes
+and hidden files, D8's pending-window recovery and duplicate scope, D9's limiter race and
+exception type, and D3's scan. The rulings are folded in, marked **controller ruling (pre-flight
+3)**; one finding (producer writes through symlinks) is rejected with its reason in D7.
+
 ## Decisions
 
 ### Backend reads
@@ -249,12 +254,17 @@ normalization and tie-break: controller ruling (pre-flight 2).**
   - `loadSearchSourceLabels(db, keys)`: `SELECT id, query FROM search_runs WHERE id IN (SELECT value FROM json_each(?))`,
     keys from the page's `search:` origins, `run_id`s and `search` markers, bound as JSON numbers
     when they are integer text (the map stays keyed by `pyStr(row.id)` as today);
-  - `loadPdfSourceLabels(db, corpusId, keys)`: today's query plus
-    `AND trim(ingest_source, ${WS}) IN (SELECT value FROM json_each(?))`, where `WS` is the
-    existing Python-whitespace set (`corpusList.js:148`) and the keys are the page's `pdf` marker
-    keys and origin keys after `pyStrip` (controller ruling, pre-flight 2: the stored side gets the
-    same normalization the loader applies, `:213`, so a padded stored key still matches). The map
-    is filled exactly as today, including the `(None, key)` entries.
+  - `loadPdfSourceLabels(db, corpusId, keys)`: keys are the page's `pdf` marker keys and origin
+    keys after `pyStrip`. The stored side gets the loader's own normalization (controller ruling,
+    pre-flight 2): each row's `ingest_source` is `pyStrip`ped in JS, as today (`:213`), and kept
+    only when it is one of the keys. The scan is scoped (controller ruling, pre-flight 3): a scoped
+    request runs a separate `SELECT … FROM ingest_source_metadata WHERE corpus_id = ? ORDER BY rowid`,
+    so the primary key `(corpus_id, ingest_source)` (`app.js:921-934`) limits it to the corpus; an
+    unscoped request (no corpus) keeps today's query, plus `ORDER BY rowid`. `ORDER BY rowid` is
+    today's full-scan order, and the loop keeps today's last-row-wins `labels.set`, so when two
+    padded keys normalize to the same value the same row wins as today. The map is filled exactly
+    as today, including the `(None, key)` entries. (No SQL `trim(…) IN json_each(?)`: pre-flight 3
+    showed it still scans the whole table.)
 - Order: page rows first, then provenance for their ids, then the pdf and search keys that the
   rows and the provenance name, then `sourceLabelForWork` per row as today.
 - **The `seed` sort** orders by the label itself, so it needs labels for the whole filtered set:
@@ -264,8 +274,11 @@ normalization and tie-break: controller ruling (pre-flight 2).**
 - Tests, `corpus-list.test.js`: golden cases unchanged. The parity fixture
   (`fixtures/corpus-list.sql`) gains an `ingest_source_metadata` row whose `ingest_source` is
   padded with spaces and U+00A0, and two markers for one work with equal `marked_at` and different
-  labels; golden cases (default, `seed:asc`, `seed:desc`, with `q`) pin the padded match and the
-  later-inserted winner in both implementations. With `db.prepare` wrapped and 1,000 extra
+  labels, plus two `ingest_source_metadata` rows of one corpus whose keys (`k` and ` k `) normalize
+  to the same value with different titles; golden cases (default, `seed:asc`, `seed:desc`, with
+  `q`) pin the padded match, the padded-duplicate winner and the later-inserted marker in both
+  implementations. `EXPLAIN QUERY PLAN` of the scoped PDF-label query shows a search on the
+  primary key (`corpus_id=?`), not a scan. With `db.prepare` wrapped and 1,000 extra
   `search_runs` rows and 1,000 extra markers in another corpus, a 5-row page's label statements
   return at most the page's keys (counted from the wrapped `.all` results; on `5260a9e` the
   `search_runs` read returns every row). The seed-sort golden cases (both directions, with `q`,
@@ -370,6 +383,12 @@ controller ruling (pre-flight 2).**
   (`corpusTag` as today: the id or `none`). `get_bib_pages.py` gets
   `--output-dir BIB_OUTPUT_DIR/corpora/<corpusTag>`; the scraper's `--input-dir` and the
   `source_metadata.json` reads use the same directory.
+- **Fresh root (controller ruling, pre-flight 3).** Start-up creates only `BIB_OUTPUT_DIR`
+  (`app.js:2848`). After the authorization checks and before enqueue, the route runs
+  `fs.mkdirSync(BIB_OUTPUT_DIR/corpora, { recursive: false })` (an `EEXIST` is fine) and then
+  requires `fs.lstatSync` of it to be a real directory (not a symlink); otherwise 404 with today's
+  text. So on a fresh root the deepest existing ancestor of a new page directory is `corpora/`,
+  which passes the strict-descendant rule below; the rule itself is unchanged.
 - **Strict boundary, kept light (controller ruling, pre-flight 2).** Pre-flight 2 showed that a
   check of the leaf alone misses a missing leaf under a symlinked parent (`get_bib_pages.py`
   creates the leaf itself, `get_bib_pages.py:314-320`), symlinked PDFs inside a valid directory (the
@@ -388,7 +407,16 @@ controller ruling (pre-flight 2).**
     `glob.glob(os.path.join(input_dir, "**/*.pdf"), recursive=True)` (`:1049`) with
     `os.walk(input_dir, followlinks=False)`, skipping any file for which `os.path.islink` is true
     (symlinked directories are not descended by `followlinks=False`), keeping `.pdf` files
-    case-sensitively as the glob did, sorted as today.
+    case-sensitively as the glob did, sorted as today. Hidden entries are treated as the glob
+    treated them (controller ruling, pre-flight 3): directories whose name starts with `.` are
+    pruned from `dirnames` in place, files whose name starts with `.` are skipped, and the final
+    list is `sorted()` by full path.
+- **Producer writes through symlinks: not checked (controller ruling, pre-flight 3, rejected).**
+  Pre-flight 3 asked for temp-file-and-replace writes in `get_bib_pages.py`, because its writes
+  follow a symlink already sitting in the leaf. Threat model: nothing in the app can create a
+  symlink under `BIB_OUTPUT_DIR` (uploads are multer files with sanitized names; only host
+  processes write there), so a planted symlink needs shell access to the server, which already
+  beats any check here. The read-side checks above stay; `get_bib_pages.py` is not changed.
 - **Reuse rule** (upload gone, `!inputExists`, `:4510-4514`, `:4678-4720`): the corpus's own
   directory first; else the legacy shared `BIB_OUTPUT_DIR/<baseName>`, only when its realpath is a
   strict descendant of `BIB_OUTPUT_DIR` and not inside `BIB_OUTPUT_DIR/corpora` (and
@@ -428,19 +456,25 @@ controller ruling (pre-flight 2).**
   - symlinks (controller ruling, pre-flight 2): `corpora/` made a symlink to a directory outside
     the root, with the leaf `corpora/2/<baseName>` missing, answers 404 and starts no child
     (on `5260a9e` there is no such check); a `source_metadata.json` that is a symlink is not read;
+  - fresh root (controller ruling, pre-flight 3): with `BIB_OUTPUT_DIR` empty (no `corpora/`), the
+    first extraction succeeds, `corpora/` exists afterwards as a real directory, and
+    `get_bib_pages.py` received `--output-dir …/corpora/<id>`;
   - Python, `test_apiscraper_v2_args.py` (or a new `test_apiscraper_dir_walk.py`): in a valid
     input directory holding `a.pdf`, a symlink `b.pdf` to a PDF elsewhere and a symlinked
     subdirectory with `c.pdf`, the directory mode processes only `a.pdf` (on `5260a9e`: all
-    three).
+    three); `.hidden.pdf` and `.cache/d.pdf` are skipped, and `z/e.pdf` comes after `a.pdf`
+    (sorted full paths).
 
 **D8. Extraction attempt ids shared by the request, the reply and the events (FE-73), controller
 ruling (pre-flight 1); delivery, duplicates and pending POSTs: controller ruling (pre-flight 2).**
 - **Attempt id.** Each click on **Extract** makes an opaque id (`crypto.randomUUID()`).
   `extractBibliography(filename, { corpusId, attemptId })` (`frontend/src/lib/api.js:293`) sends it
-  in the body. The route (`app.js:4477`) accepts `attemptId` when it matches
-  `^[A-Za-z0-9_-]{8,64}$` (else `400 { error: 'Invalid attemptId' }`; absent is allowed and means
-  none, for old clients). An id already in the server map answers
-  `409 { error: 'Duplicate attemptId' }` before anything is enqueued. The `202` body echoes
+  in the body. The route (`app.js:4477`) accepts `attemptId` when it is a string (checked first)
+  matching `^[A-Za-z0-9_-]{8,64}$` (else `400 { error: 'Invalid attemptId' }`; absent is allowed
+  and means none, for old clients). Duplicates are scoped to the initiating user (controller
+  ruling, pre-flight 3): the server map is keyed by `userId` + attempt id, and only an id this
+  user already used answers `409 { error: 'Duplicate attemptId' }`, before anything is enqueued;
+  another user's id is never detectable. The `202` body echoes
   `attempt_id`, and the structured `started` and `done` events (`sendEvent`, `:4532`, `:4552`)
   carry `attempt_id`. Text log lines are unchanged.
 - **Attempt frames go to the initiating user only.** `broadcastEvent(payload)`
@@ -454,9 +488,9 @@ ruling (pre-flight 1); delivery, duplicates and pending POSTs: controller ruling
   in `createApp`: `attemptId → { userId, corpusId, filename, state, at }`, `state` one of
   `queued`, `running`, `success`, `failed`, set at enqueue, at `started` and at `done`; at most
   1,000 entries, oldest dropped first, entries older than 24 h dropped on access. New
-  `GET /api/extract-bibliography/attempts/:attemptId` (`requireAuthMiddleware`) answers
-  `{ state }` when the entry belongs to the caller (or the caller is the admin) and the caller can
-  still read its corpus (`resolveCorpusRole`); otherwise, and for an unknown id,
+  `GET /api/extract-bibliography/attempts/:attemptId` (`requireAuthMiddleware`) looks the id up
+  under the caller's own user id only and answers `{ state }` when the entry exists and the
+  caller can still read its corpus (`resolveCorpusRole`); otherwise, and for an unknown id,
   `{ state: 'unknown' }` (no 403/404, so it confirms nothing). A backend restart empties it;
   extractions do not survive a restart either.
 - **Client map.** A module-level `extractionAttempts = new Map()` in `App.svelte`, key
@@ -478,7 +512,16 @@ ruling (pre-flight 1); delivery, duplicates and pending POSTs: controller ruling
 - **Pending POST.** From the click until the POST settles, the entry has `pending: true` and the
   row shows `extracting` with **Extract** disabled. While `pending` is true, restore and log
   reconnect send no status request (the server may not have enqueued it yet, and would answer
-  `unknown`). A failed POST (4xx/5xx/network) makes the entry `failed` with the error text.
+  `unknown`). A POST answered with an HTTP error status (4xx/5xx) makes the entry `failed` with the
+  error text.
+- **Pending-window recovery (controller ruling, pre-flight 3).** If a restore or a log reconnect
+  skipped the status check because the POST was pending, the entry records `checkDeferred: true`,
+  and once the `202` arrives one status check runs (applied under the usual same-attempt,
+  non-terminal rule), so a `done` missed during the pending window is still recovered. After an
+  ambiguous transport failure (no HTTP status: network error, aborted fetch), the entry stays busy
+  and the same status check runs before **Extract** is enabled: `queued`/`running` keep the row
+  busy, `success`/`failed` apply, `unknown` (never enqueued) makes it `failed` with the transport
+  error text. A lost response therefore never enables a second paid run.
 - **Terminal wins.** Once an entry is `extracted` or `failed` for an attempt id, nothing later for
   that id changes it: not a `202` that arrives after its `done`, and not a status reply
   (`queued`/`running`/`unknown`) that was in flight when the `done` event arrived.
@@ -500,8 +543,10 @@ ruling (pre-flight 1); delivery, duplicates and pending POSTs: controller ruling
   restored after a reload show idle, as today.
 - Tests:
   - Backend, new `extraction-attempts.test.js` (fake interpreter): the `202` and both events carry
-    the submitted `attempt_id`; an invalid id answers 400 and a repeated id 409, both before
-    enqueue (no child starts); with two members of the corpus connected to the log socket, only the
+    the submitted `attempt_id`; an invalid id (and a non-string such as a number or an array)
+    answers 400 and a repeated id from the same user 409, both before enqueue (no child starts);
+    the same id from a second user is accepted (202), and the status endpoint answers each user
+    only about their own; with two members of the corpus connected to the log socket, only the
     initiator's socket receives the attempt-bearing frames, without `user_id`; the status endpoint
     answers `queued` → `running` → `failed` for a zero-yield run, `unknown` for another user's id
     and for an unknown id; the map never exceeds its bound (set small for the test).
@@ -513,6 +558,11 @@ ruling (pre-flight 1); delivery, duplicates and pending POSTs: controller ruling
       the row shows `extracting`, **Extract** is disabled, no status request is sent; then the POST
       is released and the row follows its reply;
     - a status reply held until after the `done` event: the row keeps the terminal state;
+    - POST held, log reconnect while held, `done` dropped, then the `202` released: exactly one
+      status request follows the `202`, and its `failed` reply shows `Extraction failed`;
+    - POST aborted at the network level after the server enqueued (status endpoint answers
+      `running`): the row stays busy and **Extract** stays disabled; with `unknown` it shows the
+      error and **Extract** is enabled;
     - a `done` event for A's attempt delivered before its `202`: the row ends `extracted`/`failed`,
       and the later `202` does not set it back to `extracting`;
     - with A's `done` missed (no event), returning to A calls the status endpoint once and shows
@@ -566,20 +616,25 @@ decision; details: controller ruling (pre-flight 1); stop signal and paging: con
   `concurrent.futures.wait(..., return_when=FIRST_COMPLETED)`, then inspects every completed
   future for `OpenAlexRateLimitExceeded` **before** it refills; it submits a new request only while
   fewer than 8 are in flight and no quota error has been seen.
-- **Shared stop signal (controller ruling, pre-flight 2).** One `threading.Event` per crawl. The
-  crawl sets it on the first quota error it sees. `fetch_work_details_batch` and
-  `fetch_citing_work_ids` take `stop_event=None` and check it before each page;
-  `openalex_request_json` (`utils.py:513`) takes `stop_event=None` and checks it before each
-  attempt of its retry loop (`utils.py:562`). A set event raises `OpenAlexQuotaStop`, a new
-  subclass of `OpenAlexRateLimitExceeded`, carrying what that call fetched so far as `partial`, so
-  the existing partial handling (`_quota_partial`, `_citing_metadata`, `_details_after_quota`)
-  keeps it. Callers that pass no event behave as today.
+- **Shared stop signal (controller ruling, pre-flight 2; placement and type: controller ruling,
+  pre-flight 3).** One `threading.Event` per crawl. The worker that sees the quota error sets it
+  itself: `openalex_request_json` (`utils.py:513`) takes `stop_event=None` and sets the event just
+  before it raises `OpenAlexRateLimitExceeded` (the crawl also sets it when it inspects a failed
+  future, which is then a no-op). The event is checked at three points: before each page
+  (`fetch_work_details_batch`, `fetch_citing_work_ids`), before each attempt of the retry loop
+  (`utils.py:562`), and again right after `rate_limiter.wait_if_needed(...)` returns and before
+  `http.get(...)`, so a worker that was waiting in the limiter when another hit quota sends
+  nothing. Redirects stay as they are: the citing path refuses them (`allow_redirects=False`), so
+  every HTTP attempt passes the post-limiter check. A set event raises the existing
+  `OpenAlexRateLimitExceeded` (no new type); the citing helper attaches the rows it has through
+  its existing `partial` path (`OpenAlexScraper.py:224`), and `_quota_partial`, `_citing_metadata`
+  and `_details_after_quota` keep them as today. Callers that pass no event behave as today.
 - After the stop, the crawl waits for the requests already in flight, keeps their results and
   partials, applies the level and stops with `quota_exhausted`.
-- **Disclosed bound** (replaces the earlier seven-credit claim): after the first quota error, each
-  of the at most 7 other requests in flight may finish only the HTTP attempt it is already in; no
-  in-flight request starts another page or another retry. So the stop costs at most 7 further HTTP
-  attempts, at most 1 credit each (pure filter requests). 8 is today's cap in
+- **Disclosed bound** (controller ruling, pre-flight 3): once the event is set, the only HTTP
+  attempts that can still reach OpenAlex are those already admitted past the post-limiter check
+  at that moment: at most 7 (the other in-flight requests), at most 1 credit each (pure filter
+  requests). No in-flight request starts another page or retry. 8 is today's cap in
   `fetch_referenced_work_details`; the global OpenAlex rate limiter still gates every request. A
   barrier remains only between levels.
 - **Order.** After the level's requests, parents are applied in queue order. Within a parent:
@@ -623,6 +678,10 @@ decision; details: controller ruling (pre-flight 1); stop signal and paging: con
     was about to retry (a 503 on its first attempt) makes no second attempt;
   - a citing `next_page` on a foreign host is still refused, and a 3xx is still not followed, with
     the stop event passed;
+  - a worker held inside the limiter (a fake `wait_if_needed` that blocks on an event) while
+    another request raises quota: once released, the held worker makes no `http.get` call and
+    raises `OpenAlexRateLimitExceeded`; the event was set by the failing worker before the crawl
+    inspected its future;
   - `processed` for depth 2 counts the leaves;
   - existing `test_openalex_partial.py` quota tests keep passing; the one that asserts a detail
     fetch after a quota-stopped citing fetch (`test_keyword_citing_quota_keeps_the_partial_candidates`)
@@ -820,7 +879,8 @@ id to the extraction route that Task 3 changes). Tasks 5 and 6 both edit
   writes another corpus's `localStorage`; the status endpoint confirms nothing about others'
   attempts.
 - D9: `per-page` equals the batch length; fields carried through; at most 8 in flight; completed
-  futures inspected before each refill; the stop event checked before every page and every retry;
+  futures inspected before each refill; the stop event set by the failing worker and checked
+  before every page, every retry and after every limiter wait;
   no submission after a quota error; phase 8's citing URL and redirect rules on the new path.
 - D10: no DB access from a pool thread; the first `in_flight` items start before any yield check;
   `ItemsLatched` and item tracking behave as today.
@@ -873,8 +933,8 @@ id to the extraction route that Task 3 changes). Tasks 5 and 6 both edit
   session-correctness follow-ups with one-line fixes.
 - **D1, ruling (pre-flight 2):** `setImmediate` only after a committed batch that leaves stale rows;
   after `SQLITE_BUSY` the job waits for the 5 s poll.
-- **D3, ruling (pre-flight 2):** PDF keys match through the loader's normalization (`trim(…, WS)`
-  against stripped keys); JS and Python marker loaders order `marked_at DESC, rowid DESC`; the
+- **D3, ruling (pre-flight 2):** PDF keys match through the loader's normalization (`pyStrip` on
+  both sides; the SQL form was replaced in pre-flight 3); JS and Python marker loaders order `marked_at DESC, rowid DESC`; the
   parity fixture pins padded keys and equal timestamps.
 - **D6, ruling (pre-flight 2):** `ignoreBOM: true`, with a BOM fixture.
 - **D7, ruling (pre-flight 2):** before spawning, Node lstat-checks every existing component of the
@@ -895,3 +955,18 @@ id to the extraction route that Task 3 changes). Tasks 5 and 6 both edit
 - **D10, ruling (pre-flight 2):** the first two items start without a yield check; yields are
   checked before each refill; the existing deferral test is kept.
 - **D11, ruling (pre-flight 2):** no claim that diagnostics identify the winning provider.
+- **D3, ruling (pre-flight 3):** the scoped PDF-label read is a separate `corpus_id = ?` query
+  (primary-key range) in `rowid` order, normalized and filtered in JS, so a padded duplicate keeps
+  today's winner.
+- **D7, rulings (pre-flight 3):** create and lstat-verify `corpora/` after authorization and before
+  enqueue, keep the strict-descendant rule, fresh-root test; the walk prunes dot-directories, skips
+  dot-files and sorts full paths. Rejected: temp-file writes in `get_bib_pages.py` against symlinks
+  in the leaf (nothing in the app can create one; a planted symlink needs server shell access).
+- **D8, rulings (pre-flight 3):** one deferred status check after the `202` when restore or
+  reconnect skipped it; after a transport failure without HTTP status, the same check before
+  **Extract** is re-enabled; duplicates scoped to the initiating user; `attemptId` must be a string
+  before the pattern check.
+- **D9, rulings (pre-flight 3):** the worker that sees quota sets the event; the event is checked
+  again after `wait_if_needed` and before `http.get`; the bound is at most 7 attempts already
+  admitted at that boundary; a limiter-held test; `OpenAlexRateLimitExceeded` reused with partials
+  through `partial`, no `OpenAlexQuotaStop`.
