@@ -310,7 +310,7 @@ describe('/api/extract-bibliography per-corpus artifacts (BE-60)', () => {
     const own = path.join(bibDir, 'corpora', String(ids.one), baseName)
     writePages(own)
     const refused = await post(filename, ids.two)
-    expect([refused.status, refused.body]).toEqual([404, { error: EXTRACT_MISSING }])
+    expect([refused.status, refused.body]).toEqual([404, { error: EXTRACT_MISSING, boot_id: expect.any(String) }])
     expect(spawned).toEqual([])
     expect((await extract(filename, ids.one)).status).toBe('success')
     expect(runsOf('APIscraper_v2.py').map((e) => argAfter(e, '--input-dir'))).toEqual([own])
@@ -326,7 +326,7 @@ describe('/api/extract-bibliography per-corpus artifacts (BE-60)', () => {
     fs.symlinkSync(target, link)
     try {
       const res = await post(filename, ids.two)
-      expect([res.status, res.body]).toEqual([404, { error: EXTRACT_MISSING }])
+      expect([res.status, res.body]).toEqual([404, { error: EXTRACT_MISSING, boot_id: expect.any(String) }])
       expect(spawned).toEqual([])
       expect(events).toEqual([])
     } finally {
@@ -343,7 +343,7 @@ describe('/api/extract-bibliography per-corpus artifacts (BE-60)', () => {
     fs.symlinkSync(target, corpora)
     try {
       const res = await post(filename, ids.two)
-      expect([res.status, res.body]).toEqual([404, { error: EXTRACT_MISSING }])
+      expect([res.status, res.body]).toEqual([404, { error: EXTRACT_MISSING, boot_id: expect.any(String) }])
       expect(spawned).toEqual([])
       expect(fs.readdirSync(target)).toEqual([])
     } finally {
@@ -392,7 +392,7 @@ describe('/api/extract-bibliography per-corpus artifacts (BE-60)', () => {
     )
     try {
       const res = await post(filename, ids.two, 'other')
-      expect([res.status, res.body]).toEqual([404, { error: EXTRACT_MISSING }])
+      expect([res.status, res.body]).toEqual([404, { error: EXTRACT_MISSING, boot_id: expect.any(String) }])
     } finally {
       for (const spy of spies) spy.mockRestore()
     }
@@ -427,7 +427,7 @@ describe('/api/extract-bibliography per-corpus artifacts (BE-60)', () => {
     fs.symlinkSync(target, legacy)
     try {
       const res = await post(filename, ids.two)
-      expect([res.status, res.body]).toEqual([404, { error: EXTRACT_MISSING }])
+      expect([res.status, res.body]).toEqual([404, { error: EXTRACT_MISSING, boot_id: expect.any(String) }])
       expect(spawned).toEqual([])
       expect(events).toEqual([])
     } finally {

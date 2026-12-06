@@ -4654,7 +4654,17 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
   // --- END MODIFIED UPLOAD ENDPOINT ---
 
   // --- NEW ENDPOINT: Extract Bibliography ---
-  app.post('/api/extract-bibliography/:filename', requireAuthMiddleware, bindSubmittedCorpus, requireCorpusWriteAccess, async (req, res) => {
+  // Every reply of the extraction POST carries the process's boot id (FE-73,
+  // spec D8), the middlewares' refusals included.
+  const withBootId = (_req, res, next) => {
+    const json = res.json.bind(res);
+    res.json = (body) => json(
+      body && typeof body === 'object' && !Array.isArray(body) && !('boot_id' in body) ? { ...body, boot_id: bootId } : body
+    );
+    next();
+  };
+
+  app.post('/api/extract-bibliography/:filename', withBootId, requireAuthMiddleware, bindSubmittedCorpus, requireCorpusWriteAccess, async (req, res) => {
     const { filename } = req.params;
     // Reject path separators (Express decodes %2F into the param) and confirm the
     // resolved path stays inside UPLOADS_DIR. ensureInsideDirectory is the real

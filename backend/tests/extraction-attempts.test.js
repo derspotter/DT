@@ -243,6 +243,9 @@ describe('/api/extract-bibliography attempts (FE-73)', () => {
       const res = await post(app, filename, { corpusId: ids.one, attemptId })
       expect([res.status, res.body]).toEqual([400, { error: 'Invalid attemptId', boot_id: bootId }])
     }
+    // Every reply of this POST carries the boot id, the corpus middleware's included.
+    const badCorpus = await post(app, filename, { corpusId: 'not-a-corpus', attemptId: newId() })
+    expect([badCorpus.status, badCorpus.body]).toEqual([400, { error: 'Invalid corpusId', boot_id: bootId }])
     const sentinelId = await drain(harness)
     expect(events.every(({ event }) => event.attempt_id === sentinelId)).toBe(true)
     expect(pageCountsFor(filename)).toEqual([])
@@ -314,7 +317,10 @@ describe('/api/extract-bibliography attempts (FE-73)', () => {
     const replay = await post(app, filename, { corpusId: ids.one, attemptId }, 'other')
     expect([replay.status, replay.body]).toEqual([202, { attempt_id: attemptId, state: 'failed', boot_id: first.body.boot_id }])
     const fresh = await post(app, filename, { corpusId: ids.one, attemptId: newId() }, 'other')
-    expect(fresh.status).toBe(404)
+    expect([fresh.status, fresh.body]).toEqual([404, {
+      error: 'Uploaded PDF not found (and no extracted pages exist). Please re-upload the PDF.',
+      boot_id: first.body.boot_id,
+    }])
 
     withDb((db) => db.prepare("UPDATE user_corpora SET role = 'viewer' WHERE user_id = ? AND corpus_id = ?").run(ids.other, ids.one))
     try {

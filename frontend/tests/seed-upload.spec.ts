@@ -395,7 +395,7 @@ type Held = { release: () => void; seq: number }
 // (`abort: 'reply'`: the run exists). `abortAll` loses every request that
 // has no step.
 type ExtractStep = { gate?: Promise<void>; abort?: 'request' | 'reply'; status?: number; body?: unknown }
-type StatusStep = { gate?: Promise<void>; body?: unknown }
+type StatusStep = { gate?: Promise<void>; body?: unknown; status?: number }
 type ExtractBody = { corpusId?: number; attemptId?: string; expectedBootId?: string }
 
 async function bootCorpora(page: import('@playwright/test').Page, { clock = false } = {}) {
@@ -479,6 +479,7 @@ async function bootCorpora(page: import('@playwright/test').Page, { clock = fals
       state.statusCalls.push(attemptId)
       const step = state.statusSteps.shift()
       if (step?.gate) await step.gate
+      if (step?.status) return fulfil(route, step.body ?? { error: 'Bad gateway' }, step.status)
       return fulfil(route, step?.body ?? { state: state.runs.get(attemptId) ?? 'unknown', boot_id: state.bootId })
     }
     if (EXTRACT_POST.test(path) && request.method() === 'POST') {
@@ -1214,4 +1215,84 @@ test('a terminal result restored while its storage write fails stays in the sess
   expect(JSON.parse((await savedRows(page, A_KEY))!)).toEqual([
     expect.objectContaining({ backendFilename: 'stored-paper.pdf', status: 'failed', message: 'Extraction failed' }),
   ])
+})
+
+// The 10-minute cutoff holds even when the deadline timer runs late: the
+// page's wall clock is set to 600,001 ms after the click without running
+// any timer (setSystemTime), so only the cutoff checks themselves can act.
+test('an overdue retry callback at 600,001 ms sends nothing and gives outcome unknown', async ({ page }) => {
+  const state = await bootCorpora(page, { clock: true })
+  await uploadPdfRow(page)
+  state.abortAll = true
+  await page.clock.pauseAt((await pageNow(page)) + 1000)
+  await clickExtract(page, state)
+  await failuresHandled(page)
+  const { startedAt, retryDueAt } = (await entryOf(page, KEY()))!
+  expect(retryDueAt - startedAt).toBe(2_000)
+  await page.clock.setSystemTime(startedAt + 600_001)
+  // Runs the retry timer (due 2 s after the failure) and nothing later.
+  await page.clock.runFor(2_000)
+  expect((await entryOf(page, KEY()))?.status).toBe('unknown')
+  expect((await fetchStats(page, EXTRACT_POST)).calls).toBe(1)
+  await expect(uploadRow(page, 'paper.pdf')).toContainText(UNKNOWN)
+  await expect(extractButton(page)).toBeEnabled()
+})
+
+test('an overdue 202 at 600,001 ms is ignored: outcome unknown', async ({ page }) => {
+  const reply = deferred()
+  const state = await bootCorpora(page, { clock: true })
+  await uploadPdfRow(page)
+  state.extractSteps.push({ gate: reply.promise })
+  await page.clock.pauseAt((await pageNow(page)) + 1000)
+  await clickExtract(page, state)
+  const { startedAt } = (await entryOf(page, KEY()))!
+  await page.clock.setSystemTime(startedAt + 600_001)
+  reply.resolve()
+  await expect.poll(async () => (await fetchStats(page, EXTRACT_POST)).reads).toBe(1)
+  await expect.poll(async () => (await entryOf(page, KEY()))?.status).toBe('unknown')
+  expect((await entryOf(page, KEY()))?.resolved).toBe(false)
+  await expect(uploadRow(page, 'paper.pdf')).toContainText(UNKNOWN)
+  await expect(extractButton(page)).toBeEnabled()
+})
+
+test('an overdue reconciliation reply at 600,001 ms is ignored: outcome unknown', async ({ page }) => {
+  const held = deferred()
+  const state = await bootCorpora(page, { clock: true })
+  await uploadPdfRow(page)
+  state.extractSteps.push({ abort: 'reply' }, { status: 403, body: { error: 'Only corpus owners or editors can change corpus data' } })
+  state.statusSteps.push({ gate: held.promise, body: { state: 'running', boot_id: 'boot-1' } })
+  await page.clock.pauseAt((await pageNow(page)) + 1000)
+  await clickExtract(page, state)
+  await failuresHandled(page)
+  await page.clock.runFor(2_000)
+  await expect.poll(() => state.statusCalls.length).toBe(1)
+  const { startedAt } = (await entryOf(page, KEY()))!
+  await page.clock.setSystemTime(startedAt + 600_001)
+  held.resolve()
+  await expect.poll(async () => (await fetchStats(page, STATUS)).reads).toBe(1)
+  await expect.poll(async () => (await entryOf(page, KEY()))?.status).toBe('unknown')
+  expect((await entryOf(page, KEY()))?.resolved).toBe(false)
+  await expect(extractButton(page)).toBeEnabled()
+})
+
+test('a held same-boot failed reply still applies after a newer status GET answered 502', async ({ page }) => {
+  const older = deferred()
+  const state = await bootCorpora(page)
+  await uploadPdfRow(page)
+  await clickExtract(page, state)
+  await settleExtractReplies(page)
+  state.statusSteps.push({ gate: older.promise, body: { state: 'failed', boot_id: 'boot-1' } }, { status: 502 })
+  // The restore's GET is held; the reconnect's newer GET fails.
+  await switchAndCommit(page, state, '2')
+  await switchAndCommit(page, state, '1')
+  await expect.poll(() => state.statusCalls.length).toBe(1)
+  state.socket!.close({ code: 4000, reason: 'transient' })
+  await expect.poll(() => state.statusCalls.length, { timeout: 8000 }).toBe(2)
+  // The newer GET's 502 has been read and handled.
+  await afterBodyRead(page, STATUS, 0)
+  await expect(rowStatus(page)).toHaveText('queued')
+  older.resolve()
+  await expect(rowStatus(page)).toHaveText('failed')
+  await expect(uploadRow(page, 'paper.pdf')).toContainText('Extraction failed')
+  await expect(extractButton(page)).toBeEnabled()
 })

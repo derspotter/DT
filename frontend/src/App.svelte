@@ -2828,6 +2828,21 @@
     if (state === 'running' && attemptIsShown(entry)) ensureExtractionRunActive(entry.baseName, entry.filename)
   }
 
+  // The 10-minute cutoff of an unresolved attempt, checked before every
+  // retry or GET is sent and before any POST or GET reply applies (a late
+  // deadline timer must not let either through).
+  function pastDeadline(entry) {
+    return Date.now() >= entry.deadlineAt
+  }
+
+  // True (and the attempt outcome unknown) when an unresolved attempt is
+  // past its deadline.
+  function settleIfOverdue(entry) {
+    if (entry.resolved || attemptIsTerminal(entry) || !pastDeadline(entry)) return false
+    markAttemptUnknown(entry)
+    return true
+  }
+
   // A definite answer from the server: no retry, no deadline.
   function resolveAttempt(entry, bootId) {
     entry.bootId = bootId
@@ -2927,12 +2942,14 @@
       })
     } catch (error) {
       if (!attemptIsCurrent(entry) || attemptIsTerminal(entry) || entry.resolved) return
+      if (settleIfOverdue(entry)) return
       handleAttemptPostError(entry, error, expectedBootId)
       return
     }
     if (!attemptIsCurrent(entry) || attemptIsTerminal(entry)) return
     // A reply for another attempt is not this attempt's answer.
     if (payload?.attempt_id !== entry.attemptId) return
+    if (settleIfOverdue(entry)) return
     apiStatus = 'online'
     const state = String(payload?.state || '')
     const bootId = typeof payload?.boot_id === 'string' ? payload.boot_id : ''
@@ -2990,6 +3007,7 @@
       entry.retryTimer = null
       entry.retryDueAt = 0
       if (!attemptIsCurrent(entry) || entry.resolved || attemptIsTerminal(entry)) return
+      if (settleIfOverdue(entry)) return
       void sendExtractionAttempt(entry, { retry: true })
     }, delay)
   }
@@ -3004,18 +3022,27 @@
     } catch {
       reply = null
     }
-    if (!attemptIsCurrent(entry) || seq !== entry.statusSeq) return { stale: true, reply: null }
-    return { stale: false, reply }
+    if (!attemptIsCurrent(entry)) return { current: false, newest: false, reply: null }
+    return { current: true, newest: seq === entry.statusSeq, reply }
+  }
+
+  function terminalReply(reply) {
+    return reply?.state === 'success' || reply?.state === 'failed'
   }
 
   // One caller-scoped status GET: a definite state from the boot id the retry
-  // sent is applied, anything else is outcome unknown.
+  // sent is applied, anything else is outcome unknown. An older reply than
+  // the newest GET's applies only when it is a terminal state (terminal wins).
   async function reconcileAttempt(entry, sentBootId) {
     clearAttemptRetry(entry)
-    const { stale, reply } = await fetchAttemptStatus(entry)
-    if (stale || attemptIsTerminal(entry) || entry.resolved) return
+    if (settleIfOverdue(entry)) return
+    const { current, newest, reply } = await fetchAttemptStatus(entry)
+    if (!current || attemptIsTerminal(entry) || entry.resolved) return
+    if (settleIfOverdue(entry)) return
+    const sameBoot = Boolean(reply && sentBootId && reply.boot_id === sentBootId)
+    if (!newest && !(sameBoot && terminalReply(reply))) return
     entry.checkDeferred = false
-    if (reply && ATTEMPT_ROWS[reply.state] && sentBootId && reply.boot_id === sentBootId) {
+    if (sameBoot && ATTEMPT_ROWS[reply.state]) {
       resolveAttempt(entry, reply.boot_id)
       settleAttempt(entry, reply.state)
       return
@@ -3023,12 +3050,15 @@
     markAttemptUnknown(entry)
   }
 
-  // For missed events: only a resolved, non-terminal entry is checked.
+  // For missed events: only a resolved, non-terminal entry is checked. Only
+  // the newest GET's reply applies, except that a same-boot terminal state
+  // from an older one still does.
   async function checkAttemptStatus(entry) {
     if (!entry.resolved || attemptIsTerminal(entry)) return
     const attemptId = entry.attemptId
-    const { stale, reply } = await fetchAttemptStatus(entry)
-    if (stale || !reply) return
+    const { current, newest, reply } = await fetchAttemptStatus(entry)
+    if (!current || !reply) return
+    if (!newest && !(terminalReply(reply) && reply.boot_id === entry.bootId)) return
     applyAttemptStatusReply(entry, attemptId, reply)
   }
 
