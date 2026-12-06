@@ -732,53 +732,54 @@ def _crawl_direction(
 
     pool = ThreadPoolExecutor(max_workers=_CRAWL_IN_FLIGHT)
     try:
-        while level_items:
-            processed += len(level_items)  # leaves past max_depth too: they make no request
-            if level >= max_depth:
-                break
-            if direction == 'downstream':
-                records, quota_error = _downstream_level(
-                    pool, level_items, level, max_depth, max_related, related_sort, mailto, rate_limiter, stop_event, held,
-                )
-            elif direction == 'upstream':
-                records, quota_error = _upstream_level(
-                    pool, level_items, level, max_depth, max_related, related_sort, mailto, rate_limiter, stop_event,
-                )
-            else:
-                break
+        try:
+            while level_items:
+                processed += len(level_items)  # leaves past max_depth too: they make no request
+                if level >= max_depth:
+                    break
+                if direction == 'downstream':
+                    records, quota_error = _downstream_level(
+                        pool, level_items, level, max_depth, max_related, related_sort, mailto, rate_limiter, stop_event, held,
+                    )
+                elif direction == 'upstream':
+                    records, quota_error = _upstream_level(
+                        pool, level_items, level, max_depth, max_related, related_sort, mailto, rate_limiter, stop_event,
+                    )
+                else:
+                    break
 
-            next_items = []
-            for parent_records in records:
-                resolved = []
-                matched_norms = set()
-                for _candidate, record in parent_records:
-                    item = _to_openalex_like(record)
-                    norm = _normalize_candidate_id(item.get('id')) if item else None
-                    if not norm or norm in matched_norms:
-                        continue
-                    matched_norms.add(norm)
-                    resolved.append((norm, item))
-                matched += len(matched_norms)
-                for norm, item in resolved:
-                    if norm in local_seen:
-                        continue
-                    local_seen.add(norm)
-                    if norm not in global_ids:
-                        global_ids.add(norm)
-                        all_items.append(item)
-                    next_items.append(item)
-                    added += 1
-            if quota_error is not None:
-                quota_stop = True
-                break
-            level_items = next_items
-            level += 1
-    except BaseException:
-        # Unwinding (an error, SIGTERM's SystemExit): the workers still in flight start no other
-        # attempt or page, and nothing queued runs.
-        stop_event.set()
-        raise
+                next_items = []
+                for parent_records in records:
+                    resolved = []
+                    matched_norms = set()
+                    for _candidate, record in parent_records:
+                        item = _to_openalex_like(record)
+                        norm = _normalize_candidate_id(item.get('id')) if item else None
+                        if not norm or norm in matched_norms:
+                            continue
+                        matched_norms.add(norm)
+                        resolved.append((norm, item))
+                    matched += len(matched_norms)
+                    for norm, item in resolved:
+                        if norm in local_seen:
+                            continue
+                        local_seen.add(norm)
+                        if norm not in global_ids:
+                            global_ids.add(norm)
+                            all_items.append(item)
+                        next_items.append(item)
+                        added += 1
+                if quota_error is not None:
+                    quota_stop = True
+                    break
+                level_items = next_items
+                level += 1
+        finally:
+            # Every exit (normal, an error, SIGTERM's SystemExit mid-unwind) wakes the workers
+            # waiting in the limiter or a backoff before the shutdown waits for them.
+            stop_event.set()
     finally:
+        stop_event.set()  # again: a SIGTERM may have cut the set above short
         pool.shutdown(wait=True, cancel_futures=True)
 
     return {

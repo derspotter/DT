@@ -176,6 +176,9 @@ def fetch_citing_work_ids(
     )
     if include_links:
         select_fields += ",referenced_works,cited_by_api_url"
+    if api_key:
+        # The caller's key wins: any api_key in the stored URL is dropped first.
+        openalex_url = redact_openalex_key(openalex_url)
     url = f"{openalex_url}&select={select_fields}&per-page=100"
     if api_key:
         url = f"{url}&api_key={quote_plus(api_key)}"
@@ -230,6 +233,9 @@ def fetch_citing_work_ids(
             if meta.get("next_page") and len(citing_work_ids) < max_citations:
                 next_page = meta["next_page"]
                 url = _openalex_api_url(next_page)
+                if url is not None and api_key:
+                    # The caller's key wins over one the next_page URL carries (sent as a parameter).
+                    url = redact_openalex_key(url)
                 if url is None:
                     _mark_incomplete(citing_work_ids, _not_openalex_message(next_page))
                 else:

@@ -154,6 +154,18 @@ def _setup(monkeypatch, recorder):
     return mod
 
 
+class _FirstSetter(threading.Event):
+    """Remembers whether the first set() came from a worker thread (the request that saw quota)
+    or from the coordinator; the crawl also sets its event on every exit."""
+
+    first_by_worker = None
+
+    def set(self):
+        if self.first_by_worker is None:
+            self.first_by_worker = threading.current_thread() is not threading.main_thread()
+        super().set()
+
+
 def _capture_event(monkeypatch, mod, factory=threading.Event):
     captured = []
 
@@ -415,7 +427,7 @@ def test_quota_on_the_third_of_twenty_detail_batches_stops_submissions_and_keeps
     works, base = _twenty_parents()
     recorder = _Recorder(works)
     mod = _setup(monkeypatch, recorder)
-    events = _capture_event(monkeypatch, mod)
+    events = _capture_event(monkeypatch, mod, _FirstSetter)
     others = _Admitted(7)
 
     def handler(call):
@@ -429,7 +441,7 @@ def test_quota_on_the_third_of_twenty_detail_batches_stops_submissions_and_keeps
     recorder.handler = handler
     stats, all_items = _crawl(mod, base, 2, 100, "downstream")
 
-    assert stats["quota_exhausted"] is True and events[0].is_set()
+    assert stats["quota_exhausted"] is True and events[0].first_by_worker is True
     assert len(recorder.calls) == 8  # the 8 in flight; nothing submitted after the quota
     first = sorted(int(c.ids[0][1:]) // 100 for c in recorder.calls)
     assert first == list(range(8))
@@ -446,10 +458,10 @@ def test_a_daily_budget_429_on_a_detail_batch_raises_without_sleeping(monkeypatc
     works = {w: _work(w) for w in ("W1", "W2")}
     recorder = _Recorder(works, handler=lambda call: _quota_429())
     mod = _setup(monkeypatch, recorder)
-    events = _capture_event(monkeypatch, mod)
+    events = _capture_event(monkeypatch, mod, _FirstSetter)
     stats, all_items = _crawl(mod, [_work("W100", refs=["W1", "W2"])], 2, 10, "downstream")
 
-    assert stats["quota_exhausted"] is True and events[0].is_set()
+    assert stats["quota_exhausted"] is True and events[0].first_by_worker is True
     assert len(recorder.calls) == 1 and _offline == []
     assert [(i["id"], i["display_name"]) for i in all_items[1:]] == [(_url("W1"), None), (_url("W2"), None)]
 
@@ -918,3 +930,98 @@ def test_a_two_page_citing_fetch_keeps_the_callers_api_key(monkeypatch):
     assert len(recorder.calls) == 2
     assert [c.query["api_key"] for c in recorder.calls] == ["caller-key", "caller-key"]
     assert [c.query["mailto"] for c in recorder.calls] == ["m@example.org", "m@example.org"]
+
+
+# --- fix round 3 ---------------------------------------------------------------------------------
+
+def test_the_callers_api_key_wins_over_one_in_the_stored_or_next_page_url(monkeypatch):
+    recorder = _Recorder()
+
+    def handler(call):
+        if call.query.get("page") == "2":
+            return _Resp(200, {"results": [_citing_row("W3")], "meta": {}})
+        return _Resp(200, {"results": [_citing_row("W2")],
+                           "meta": {"next_page": "https://api.openalex.org/works?filter=cites:W1&page=2&api_key=page-key"}})
+
+    recorder.handler = handler
+    rows = OpenAlexScraper.fetch_citing_work_ids(
+        "https://api.openalex.org/works?filter=cites:W1&api_key=stored-key", _Limiter(), mailto="m@example.org",
+        session=recorder, api_key="caller-key",
+    )
+    assert [r["openalex_id"] for r in rows] == ["W2", "W3"] and len(recorder.calls) == 2
+    for call in recorder.calls:
+        assert "page-key" not in call.url and "stored-key" not in call.url
+        assert parse_qsl(urlsplit(call.url).query).count(("api_key", "caller-key")) <= 1
+        assert call.query["api_key"] == "caller-key"
+
+
+def test_sigterm_during_an_executor_error_unwind_still_wakes_the_waiting_worker(monkeypatch, tmp_path, capsys):
+    """An executor error unwinds the crawl; SIGTERM arrives right before the stop event's first
+    set() could wake the workers. The worker held in its backoff still wakes on the event (its
+    wait returns True), not by running out its timeout."""
+    recorder = _Recorder(handler=lambda call: _Resp(503) if call.cites == "W1" else None)
+    mod = _setup(monkeypatch, recorder)
+    monkeypatch.setattr(mod, "get_global_rate_limiter", lambda: _Limiter())
+    in_backoff = threading.Event()
+    woke = []
+
+    def pause(seconds, stop_event=None):
+        in_backoff.set()
+        result = stop_event.wait(GATE_TIMEOUT)
+        # Woken by the event itself (its own flag set), not by running out the timeout: after a
+        # timeout the crawl wait also answers True once SIGTERM's flag is up, so check the flag.
+        woke.append(result and threading.Event.is_set(stop_event))
+        return result
+
+    monkeypatch.setattr(utils, "_pause", pause)
+    signalled = []
+
+    class SigtermBeforeFirstWake(mod._CrawlStopEvent):
+        def set(self):
+            if threading.current_thread() is threading.main_thread() and not signalled:
+                signalled.append(sys.exc_info()[0])  # what the main thread was unwinding
+                signal.raise_signal(signal.SIGTERM)  # the handler runs here: SystemExit, no wake yet
+            super().set()
+
+    _capture_event(monkeypatch, mod, SigtermBeforeFirstWake)
+
+    class FailingPool(mod.ThreadPoolExecutor):
+        submissions = 0
+
+        def submit(self, fn, *args, **kwargs):
+            FailingPool.submissions += 1
+            if FailingPool.submissions == 2:
+                assert in_backoff.wait(GATE_TIMEOUT)  # the first request is held in its backoff
+                raise RuntimeError("executor failure")
+            return super().submit(fn, *args, **kwargs)
+
+    monkeypatch.setattr(mod, "ThreadPoolExecutor", FailingPool)
+    base = [_work("W1"), _work("W2")]
+
+    def fake_search(**kwargs):
+        kwargs["on_page"](base, {"count": len(base)})
+        return base
+
+    monkeypatch.setattr(mod, "search_openalex", fake_search)
+    monkeypatch.setattr(sys, "argv", [
+        "x", "--db-path", str(tmp_path / "t.db"), "--query", "q", "--corpus-id", "1",
+        "--include-upstream", "--no-include-downstream", "--related-depth-upstream", "1",
+    ])
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        with pytest.raises(SystemExit) as excinfo:
+            mod.main()
+        assert excinfo.value.code == 0
+    finally:
+        signal.signal(signal.SIGTERM, previous if callable(previous) or previous in (signal.SIG_DFL, signal.SIG_IGN) else signal.SIG_DFL)
+
+    assert signalled == [RuntimeError]  # SIGTERM arrived during the executor error's unwind
+    assert woke == [True]  # the held worker woke on the event
+    assert [c.cites for c in recorder.calls] == ["W1"]  # and made no retry
+    run_id = [json.loads(l) for l in capsys.readouterr().out.strip().splitlines() if l.startswith("{")][0]["runId"]
+    from dl_lit.db_manager import DatabaseManager
+
+    db = DatabaseManager(db_path=tmp_path / "t.db")
+    status = db.conn.execute("SELECT status FROM search_runs WHERE id = ?", (run_id,)).fetchone()[0]
+    db.close_connection()
+    assert status == "cancelled"
