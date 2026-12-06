@@ -142,6 +142,10 @@ Codex pre-flight 1 (`.superpowers/sdd/2026-12-06-review-fixes-10-performance/spe
 returned "needs fixes". The controller's rulings on it are folded into D1, D3–D11 and the
 Non-goals, each marked **controller ruling (pre-flight 1)**. D2 is unchanged.
 
+Codex pre-flight 2 (`spec-preflight-2.md`, same folder) found D1–D11's earlier findings addressed
+except D7's symlink boundary and D9's quota stop, and raised new points on D1, D3, D6, D7, D8, D9,
+D10 and D11. The controller's rulings are folded in, marked **controller ruling (pre-flight 2)**.
+
 ## Decisions
 
 ### Backend reads
@@ -169,11 +173,12 @@ controller call; refresh placement: controller ruling (pre-flight 1).**
   background job, started in `index.js` next to `startPipelineJobRetention` (`index.js:104`), so tests drive it directly: `refreshWorkSortKeys(db)` computes at most 1,000 stale rows (about
   8 ms) with the existing JS functions (`searchableText`, `authorsSortKey`,
   `strOrEmpty(...).toLowerCase()`), in one write transaction with `busy_timeout = 0` (saved and
-  restored as in `pipelineJobRetention.js:21-35`), so it never waits for a lock. On
-  `SQLITE_BUSY` it skips and retries on the next tick. While stale rows remain it schedules the
-  next batch with `setImmediate` (the event loop serves requests between batches); when none
-  remain it checks again every 5 s (`SELECT 1 … WHERE search_text IS NULL LIMIT 1`, an index
-  probe). The timer is `unref`'d. The first fill of
+  restored as in `pipelineJobRetention.js:21-35`), so it never waits for a lock. Scheduling
+  (controller ruling, pre-flight 2): after a batch that committed and left stale rows, the next
+  batch runs on `setImmediate` (the event loop serves requests between batches); after
+  `SQLITE_BUSY`, or when no stale row remains, the job falls back to the delayed 5 s poll
+  (`SELECT 1 … WHERE search_text IS NULL LIMIT 1`, an index probe), so a held lock never causes a
+  hot retry loop. The timer is `unref`'d. The first fill of
   72k rows takes about 72 batches.
 - **Reading the keys.** When `work_sort_keys` exists, each key is a correlated scalar lookup on its
   primary key, with the JS function as the fallback:
@@ -228,26 +233,39 @@ controller call; refresh placement: controller ruling (pre-flight 1).**
   `dt_corpus_lower` 0 times (on `5260a9e`: 1,000).
 
 
-**D3. Labels for the returned page only (BE-47), controller ruling (pre-flight 1).**
+**D3. Labels for the returned page only (BE-47), controller ruling (pre-flight 1); key
+normalization and tie-break: controller ruling (pre-flight 2).**
 - No memo (pre-flight 1: worker heartbeats move `data_version` even when idle, and a memo would
   keep whole-corpus maps of every visited corpus). Instead the three loaders take the keys they
   need, bound through `json_each(?)`:
   - `loadSeedProvenance(db, corpusId, workIds)`: today's query plus
-    `AND work_id IN (SELECT value FROM json_each(?))`, same `ORDER BY marked_at DESC` and
-    first-wins rule;
+    `AND work_id IN (SELECT value FROM json_each(?))` (ids bound as JSON numbers), first-wins rule
+    unchanged, with an explicit tie-break (controller ruling, pre-flight 2):
+    `ORDER BY marked_at DESC, rowid DESC`, so of two markers with the same `marked_at` the one
+    inserted later wins, whatever index SQLite picks. `corpus_list.py`'s `load_seed_provenance`
+    (`backend/scripts/corpus_list.py:124-135`), the golden oracle, gets the same `ORDER BY`, in the
+    same task. Today the tie follows scan order, which the page predicate can change (pre-flight 2
+    reproduced a flip);
   - `loadSearchSourceLabels(db, keys)`: `SELECT id, query FROM search_runs WHERE id IN (SELECT value FROM json_each(?))`,
-    keys from the page's `search:` origins, `run_id`s and `search` markers;
+    keys from the page's `search:` origins, `run_id`s and `search` markers, bound as JSON numbers
+    when they are integer text (the map stays keyed by `pyStr(row.id)` as today);
   - `loadPdfSourceLabels(db, corpusId, keys)`: today's query plus
-    `AND ingest_source IN (SELECT value FROM json_each(?))`, keys from the page's `pdf` markers and
-    origin keys (stripped, as `sourceLabelForWork` reads them). The map is filled exactly as today,
-    including the `(None, key)` entries.
+    `AND trim(ingest_source, ${WS}) IN (SELECT value FROM json_each(?))`, where `WS` is the
+    existing Python-whitespace set (`corpusList.js:148`) and the keys are the page's `pdf` marker
+    keys and origin keys after `pyStrip` (controller ruling, pre-flight 2: the stored side gets the
+    same normalization the loader applies, `:213`, so a padded stored key still matches). The map
+    is filled exactly as today, including the `(None, key)` entries.
 - Order: page rows first, then provenance for their ids, then the pdf and search keys that the
   rows and the provenance name, then `sourceLabelForWork` per row as today.
 - **The `seed` sort** orders by the label itself, so it needs labels for the whole filtered set:
   it runs the same loaders with the keys of the full filtered `light` row set
   (`corpusList.js:408`), once per request, as today; nothing is kept after the request.
 - User-visible: none.
-- Tests, `corpus-list.test.js`: golden cases unchanged. With `db.prepare` wrapped and 1,000 extra
+- Tests, `corpus-list.test.js`: golden cases unchanged. The parity fixture
+  (`fixtures/corpus-list.sql`) gains an `ingest_source_metadata` row whose `ingest_source` is
+  padded with spaces and U+00A0, and two markers for one work with equal `marked_at` and different
+  labels; golden cases (default, `seed:asc`, `seed:desc`, with `q`) pin the padded match and the
+  later-inserted winner in both implementations. With `db.prepare` wrapped and 1,000 extra
   `search_runs` rows and 1,000 extra markers in another corpus, a 5-row page's label statements
   return at most the page's keys (counted from the wrapped `.all` results; on `5260a9e` the
   `search_runs` read returns every row). The seed-sort golden cases (both directions, with `q`,
@@ -318,7 +336,8 @@ call; sharing and bounds: controller ruling (pre-flight 1).**
   sanitization and `path.basename` on the decoded name, then `clampUtf8Name`. `recoverUtf8Name`:
   if any char is above U+00FF, return the value unchanged (busboy decoded it from `filename*`);
   else take `Buffer.from(value, 'latin1')` and decode it with
-  `new TextDecoder('utf-8', { fatal: true })`; return the decoded text if decoding succeeds and the
+  `new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })` (`ignoreBOM` keeps a leading U+FEFF,
+  which the default decoder drops; controller ruling, pre-flight 2); return the decoded text if decoding succeeds and the
   bytes contain any byte ≥ 0x80, else the value unchanged.
 - **Documented ambiguity:** once multer hands over `originalname`, the plain and extended
   (`filename*`) forms cannot be told apart for names made only of chars ≤ U+00FF. An extended
@@ -337,11 +356,13 @@ call; sharing and bounds: controller ruling (pre-flight 1).**
   same name (on `5260a9e`: `MÃ¼ller Ã….pdf`). A hand-built body with
   `filename*=UTF-8''%E2%82%AC.pdf` stores `-€.pdf`. A raw latin1 byte name (`0xFC`, invalid
   UTF-8) is stored as busboy decoded it (`ü`). A raw UTF-8 name containing U+FFFD keeps it. A raw
+  UTF-8 name that starts with a BOM (`EF BB BF` + `Ü.pdf`) keeps its U+FEFF. A raw
   UTF-8 name `a/..\\Ü.pdf` is sanitized after decoding (stored as `-Ü.pdf`). Import and
   extraction of the UTF-8 name pass the ownership check.
 
 **D7. Per-corpus page directory, strict artifact boundaries, corpus-scoped success counts
-(BE-60), controller call; boundaries and counts: controller ruling (pre-flight 1).**
+(BE-60), controller call; boundaries and counts: controller ruling (pre-flight 1); symlink checks:
+controller ruling (pre-flight 2).**
 - **Order of checks unchanged:** phase 9's submitted-corpus binding, write check, filename
   validation and staged-owner check (`app.js:4477-4501`) run first; the artifact lookup comes
   after them.
@@ -349,12 +370,25 @@ call; sharing and bounds: controller ruling (pre-flight 1).**
   (`corpusTag` as today: the id or `none`). `get_bib_pages.py` gets
   `--output-dir BIB_OUTPUT_DIR/corpora/<corpusTag>`; the scraper's `--input-dir` and the
   `source_metadata.json` reads use the same directory.
-- **Strict boundary.** New `resolveArtifactDir(root, ...segments)`: builds the path, then requires
-  `fs.realpathSync` of the candidate (when it exists) to be a strict descendant of
-  `fs.realpathSync(root)` (`startsWith(rootReal + path.sep)`, never equal to the root), so a
-  symlink inside the tree cannot point the scraper (which globs `**/*.pdf` recursively,
-  `APIscraper_v2.py:1048`) elsewhere. `ensureInsideDirectory` (`app.js:1455-1459`, lexical,
-  accepts the root) is not used for artifacts. A failed check answers 404 with today's text.
+- **Strict boundary, kept light (controller ruling, pre-flight 2).** Pre-flight 2 showed that a
+  check of the leaf alone misses a missing leaf under a symlinked parent (`get_bib_pages.py`
+  creates the leaf itself, `get_bib_pages.py:314-320`), symlinked PDFs inside a valid directory (the
+  scraper's recursive glob follows them, `APIscraper_v2.py:1048-1049`) and a symlinked sidecar
+  (Node reads it, `app.js:4682`, `:4763`). So:
+  - **Node, before spawning:** new `checkArtifactPath(root, target)`. It walks the components of
+    `target` below `root`; every component that exists must be a real directory by `fs.lstatSync`
+    (not a symlink); the deepest existing ancestor's `fs.realpathSync` must be strictly inside
+    `fs.realpathSync(root)` (`startsWith(rootReal + path.sep)`, never equal). It runs on the
+    `--output-dir` and the page directory before `get_bib_pages.py`, and on the reuse directory
+    before the scraper. `ensureInsideDirectory` (`app.js:1455-1459`, lexical, accepts the root) is
+    not used for artifacts. A failed check answers 404 with today's text before any child starts.
+  - **Node, sidecar:** `source_metadata.json` is read only when `fs.lstatSync` shows a regular
+    file (not a symlink); otherwise it is treated as absent, with today's "not found" log line.
+  - **Python, PDF walk:** `APIscraper_v2.py`'s directory mode replaces
+    `glob.glob(os.path.join(input_dir, "**/*.pdf"), recursive=True)` (`:1049`) with
+    `os.walk(input_dir, followlinks=False)`, skipping any file for which `os.path.islink` is true
+    (symlinked directories are not descended by `followlinks=False`), keeping `.pdf` files
+    case-sensitively as the glob did, sorted as today.
 - **Reuse rule** (upload gone, `!inputExists`, `:4510-4514`, `:4678-4720`): the corpus's own
   directory first; else the legacy shared `BIB_OUTPUT_DIR/<baseName>`, only when its realpath is a
   strict descendant of `BIB_OUTPUT_DIR` and not inside `BIB_OUTPUT_DIR/corpora` (and
@@ -390,16 +424,31 @@ call; sharing and bounds: controller ruling (pre-flight 1).**
     `corpora/1/<baseName>` is not reused for corpus 2 (404); a corpus directory that is a symlink to
     a directory outside `BIB_OUTPUT_DIR` answers 404 and starts no child;
   - an unowned staged name answers today's 404 before any artifact path is touched (no `stat`
-    under `BIB_OUTPUT_DIR`).
+    under `BIB_OUTPUT_DIR`);
+  - symlinks (controller ruling, pre-flight 2): `corpora/` made a symlink to a directory outside
+    the root, with the leaf `corpora/2/<baseName>` missing, answers 404 and starts no child
+    (on `5260a9e` there is no such check); a `source_metadata.json` that is a symlink is not read;
+  - Python, `test_apiscraper_v2_args.py` (or a new `test_apiscraper_dir_walk.py`): in a valid
+    input directory holding `a.pdf`, a symlink `b.pdf` to a PDF elsewhere and a symlinked
+    subdirectory with `c.pdf`, the directory mode processes only `a.pdf` (on `5260a9e`: all
+    three).
 
 **D8. Extraction attempt ids shared by the request, the reply and the events (FE-73), controller
-ruling (pre-flight 1).**
+ruling (pre-flight 1); delivery, duplicates and pending POSTs: controller ruling (pre-flight 2).**
 - **Attempt id.** Each click on **Extract** makes an opaque id (`crypto.randomUUID()`).
   `extractBibliography(filename, { corpusId, attemptId })` (`frontend/src/lib/api.js:293`) sends it
   in the body. The route (`app.js:4477`) accepts `attemptId` when it matches
   `^[A-Za-z0-9_-]{8,64}$` (else `400 { error: 'Invalid attemptId' }`; absent is allowed and means
-  none, for old clients). The `202` body echoes `attempt_id`, and the structured `started` and
-  `done` events (`sendEvent`, `:4532`, `:4552`) carry `attempt_id`. Text log lines are unchanged.
+  none, for old clients). An id already in the server map answers
+  `409 { error: 'Duplicate attemptId' }` before anything is enqueued. The `202` body echoes
+  `attempt_id`, and the structured `started` and `done` events (`sendEvent`, `:4532`, `:4552`)
+  carry `attempt_id`. Text log lines are unchanged.
+- **Attempt frames go to the initiating user only.** `broadcastEvent(payload)`
+  (`logSocket.js:111-114`) gains an optional target: an extraction event that carries
+  `attempt_id` also carries the initiator's `user_id` server-side, and `deliver` sends it only to
+  sockets of that user (still subject to `canReceive`); `user_id` is removed from the frame before
+  sending. Other corpus members no longer receive attempt-bearing extraction frames; events
+  without an attempt id (old clients) keep today's corpus delivery.
 - **Server-side attempt status, for missed events.** A zero-yield or failed run leaves no
   ingest row, so the ingest-runs poll cannot reveal it. The lightest recovery is an in-memory map
   in `createApp`: `attemptId → { userId, corpusId, filename, state, at }`, `state` one of
@@ -417,27 +466,32 @@ ruling (pre-flight 1).**
   1. the reply of `extractForItem` (`:2722`): updates the entry only if `entry.attemptId` is its
      own id; it replaces the `corpusScopeEpoch` drop (`stale()`, `:2730`) with this match, so after
      A→B→A the reply still lands; the session check stays;
-  2. structured events (`handleExtractionFrame`, `:4509-4547`): an event whose `attempt_id` equals
-     the entry's id for `(user, event.corpus_id, filename)` updates it; an event for a key with no
-     entry creates one (another tab of the same user started it); an event with a different id
-     than the entry's is ignored (an older attempt). Events without `attempt_id` (runs started
-     before the deploy) only create an entry when none exists;
-  3. the status endpoint, on restore (below).
+  2. structured events (`handleExtractionFrame`, `:4509-4547`): an event updates an entry only when
+     its `attempt_id` equals the entry's id for `(user, event.corpus_id, filename)`. An event with
+     no matching entry (another tab, an older attempt, a run without an attempt id) changes no
+     entry and no row status: there is no cross-tab adoption;
+  3. the status endpoint (below), whose reply applies only if the entry still holds the same
+     attempt id and is not terminal.
   The text-log handler `updateExtractionProgressFromLog` (`:1127-1330`) stops changing upload
   status: its `updateUploadByBackendFilename` call (`:1260`) goes; it still drives the progress
   bar.
-- **Terminal wins.** Once an entry is `extracted` or `failed` for an attempt id, an
-  acknowledgement for the same id (`queued`/`extracting`, from a `202` that arrives after its
-  `done`) does not change it.
+- **Pending POST.** From the click until the POST settles, the entry has `pending: true` and the
+  row shows `extracting` with **Extract** disabled. While `pending` is true, restore and log
+  reconnect send no status request (the server may not have enqueued it yet, and would answer
+  `unknown`). A failed POST (4xx/5xx/network) makes the entry `failed` with the error text.
+- **Terminal wins.** Once an entry is `extracted` or `failed` for an attempt id, nothing later for
+  that id changes it: not a `202` that arrives after its `done`, and not a status reply
+  (`queued`/`running`/`unknown`) that was in flight when the `done` event arrived.
 - **Visible row.** An entry change updates the visible row (by `backendFilename`) only when the
   entry's user is the signed-in user and its corpus equals `currentCorpusId` exactly (numbers;
   `null` matches only `null`). Nothing else writes rows of other corpora, and no path writes
   another corpus's `localStorage` key.
 - **Restore.** `restoreStoredUploads` overlays the restored corpus's entries onto its rows by
   `backendFilename`. A non-terminal entry sets `extracting`/`queued` (so **Extract** stays
-  disabled, `:5041`) and triggers one `GET …/attempts/:attemptId`: `success`/`failed` apply as
-  terminal, `queued`/`running` keep the row busy, `unknown` drops the entry and leaves the row idle
-  (Extract enabled). A terminal entry sets the row's status and message, then
+  disabled, `:5041`) and, unless its POST is still pending, triggers one
+  `GET …/attempts/:attemptId`. The reply is applied only if the entry still holds that attempt id
+  and is not terminal: `success`/`failed` apply as terminal, `queued`/`running` keep the row busy,
+  `unknown` drops the entry and leaves the row idle (Extract enabled). A terminal entry sets the row's status and message, then
   `persistStoredUploads()` saves it under the active user and corpus key, and only then the entry
   is deleted. The same status check runs for the current corpus's non-terminal entries when the
   log stream reconnects.
@@ -446,21 +500,28 @@ ruling (pre-flight 1).**
   restored after a reload show idle, as today.
 - Tests:
   - Backend, new `extraction-attempts.test.js` (fake interpreter): the `202` and both events carry
-    the submitted `attempt_id`; an invalid id answers 400 and starts nothing; the status endpoint
+    the submitted `attempt_id`; an invalid id answers 400 and a repeated id 409, both before
+    enqueue (no child starts); with two members of the corpus connected to the log socket, only the
+    initiator's socket receives the attempt-bearing frames, without `user_id`; the status endpoint
     answers `queued` → `running` → `failed` for a zero-yield run, `unknown` for another user's id
     and for an unknown id; the map never exceeds its bound (set small for the test).
   - Frontend, `seed-upload.spec.ts` (routed API, two corpora):
     - Extract in A with the POST held; switch to B; release the reply (`202 started`); back in A
       the row shows `extracting`, **Extract** is disabled, and the POST ran exactly once (on
       `5260a9e`: idle row, a second click sends a second POST);
+    - Extract in A with the POST held; switch to B and back to A while the POST is still held:
+      the row shows `extracting`, **Extract** is disabled, no status request is sent; then the POST
+      is released and the row follows its reply;
+    - a status reply held until after the `done` event: the row keeps the terminal state;
     - a `done` event for A's attempt delivered before its `202`: the row ends `extracted`/`failed`,
       and the later `202` does not set it back to `extracting`;
     - with A's `done` missed (no event), returning to A calls the status endpoint once and shows
       `Extraction failed` for `failed`, an idle row for `unknown`;
     - a terminal state restored in A is in A's `localStorage` key afterwards; B's key is byte-equal
       before and after everything A's attempt does;
-    - attempt 1 failed, attempt 2 running: a late event or reply carrying attempt 1's id leaves the
-      row as attempt 2 set it;
+    - attempt 1 failed, attempt 2 running: a late event, reply or status reply carrying attempt 1's
+      id leaves the row as attempt 2 set it;
+    - a `started` event with an attempt id this tab did not create changes no row;
     - a `done` event for corpus A with a file name that B's list also holds leaves B's row
       unchanged, and a text log line `[extract-status]… done status=failed` for any corpus changes
       no row status.
@@ -468,7 +529,8 @@ ruling (pre-flight 1).**
 ### Python throughput
 
 **D9. Keyword expansion: level batches, no second fetch, one refilled pool of 8 (PY-07), owner
-decision; details: controller ruling (pre-flight 1).**
+decision; details: controller ruling (pre-flight 1); stop signal and paging: controller ruling
+(pre-flight 2).**
 - **Fetch helpers.** The single-batch body of `fetch_referenced_work_details`
   (`_fetch_batch`, `OpenAlexScraper.py:307-356`) becomes `fetch_work_details_batch(ids, rate_limiter, *, include_links, mailto, session, timeout, api_key)`:
   one filter request, `per-page` set to `len(ids)` (pre-flight 1: today's hard-coded
@@ -478,7 +540,17 @@ decision; details: controller ruling (pre-flight 1).**
   other callers (`seed_expand.py:158`, the CLI) see no change. `fetch_citing_work_ids` adds
   `referenced_works_count,cited_by_count,publication_date` to its `select` and its mapping; its URL
   validation (`citing_works_url`, `_openalex_api_url`), redirect refusal (`allow_redirects=False`)
-  and `next_page` check (phase 8) stay, and the crawl calls it unchanged for every `cites:` list.
+  and `next_page` check (phase 8) stay, and the crawl calls it for every `cites:` list.
+- **Paging contract (explicit).** Today `fetch_citing_work_ids` requests `per-page=100` and follows
+  only `meta.next_page` (`OpenAlexScraper.py:213-220`). The OpenAlex paging reference
+  (help.openalex.org/api/paging) documents basic paging with a `page` parameter and cursor paging
+  with `cursor=*` and `meta.next_cursor`; it documents no `meta.next_page`. So against the
+  documented API every citing fetch is one HTTP request of at most 100 rows (a parent's cap above
+  100 is not reached, as today). This phase keeps that contract: one citing request per parent;
+  the `next_page` branch stays as the phase 8 code left it, with its host validation, and is
+  covered by the stop signal below if a server ever sends it. Moving to cursor paging is not part
+  of this phase. Detail and refresh requests are single-page by construction
+  (`per-page = len(ids)`, ≤ 100).
 - **Level work.** `_crawl_direction` works level by level (today's BFS levels). For one level:
   - downstream: parents without `referenced_works` are refreshed with
     `fetch_work_details_batch` (≤ 100 ids each, links on), replacing the per-work
@@ -490,15 +562,26 @@ decision; details: controller ruling (pre-flight 1).**
   - upstream: one `fetch_citing_work_ids` per parent, `include_links` when `level + 1 < max_depth`;
     its rows are the details, so no detail request follows.
 - **One refilled pool.** One `ThreadPoolExecutor(max_workers=8)` per crawl runs every request of
-  the level (refresh batches, detail batches, citing lists). The crawl submits a new request only
-  while fewer than 8 are in flight and no quota error has been seen; on the first
-  `OpenAlexRateLimitExceeded` it stops submitting, waits for the requests already in flight, and
-  keeps their results and the failing request's partials (`_quota_partial`, `_citing_metadata`,
-  `_details_after_quota`, as today). The level's results are then applied and the crawl stops with
-  `quota_exhausted`. Disclosed cost: at a quota stop up to 7 requests already in flight still run
-  (at most 7 credits more than a serial crawl would spend after the same failure). 8 is today's
-  cap in `fetch_referenced_work_details`; the global OpenAlex rate limiter still gates every
-  request. A barrier remains only between levels.
+  the level (refresh batches, detail batches, citing lists). The loop waits with
+  `concurrent.futures.wait(..., return_when=FIRST_COMPLETED)`, then inspects every completed
+  future for `OpenAlexRateLimitExceeded` **before** it refills; it submits a new request only while
+  fewer than 8 are in flight and no quota error has been seen.
+- **Shared stop signal (controller ruling, pre-flight 2).** One `threading.Event` per crawl. The
+  crawl sets it on the first quota error it sees. `fetch_work_details_batch` and
+  `fetch_citing_work_ids` take `stop_event=None` and check it before each page;
+  `openalex_request_json` (`utils.py:513`) takes `stop_event=None` and checks it before each
+  attempt of its retry loop (`utils.py:562`). A set event raises `OpenAlexQuotaStop`, a new
+  subclass of `OpenAlexRateLimitExceeded`, carrying what that call fetched so far as `partial`, so
+  the existing partial handling (`_quota_partial`, `_citing_metadata`, `_details_after_quota`)
+  keeps it. Callers that pass no event behave as today.
+- After the stop, the crawl waits for the requests already in flight, keeps their results and
+  partials, applies the level and stops with `quota_exhausted`.
+- **Disclosed bound** (replaces the earlier seven-credit claim): after the first quota error, each
+  of the at most 7 other requests in flight may finish only the HTTP attempt it is already in; no
+  in-flight request starts another page or another retry. So the stop costs at most 7 further HTTP
+  attempts, at most 1 credit each (pure filter requests). 8 is today's cap in
+  `fetch_referenced_work_details`; the global OpenAlex rate limiter still gates every request. A
+  barrier remains only between levels.
 - **Order.** After the level's requests, parents are applied in queue order. Within a parent:
   when it has more candidates than `max_related`, its kept ids in ranked order (sort key
   descending, ties in original candidate order, unranked ids last, as `_rank_candidate_ids`);
@@ -534,6 +617,12 @@ decision; details: controller ruling (pre-flight 1).**
   - a recorder that blocks lets at most 8 requests be in flight;
   - a quota error on the third of 20 detail batches: no request is submitted after it, at most 7
     others ran, and their rows plus bare-id records are kept;
+  - quota stop during a multipage citing fetch: one parent's citing page 1 answers with a
+    `meta.next_page` (driving the helper's existing branch) and blocks until another request has
+    raised the quota error; page 2 is never requested, page 1's rows are kept, and a request that
+    was about to retry (a 503 on its first attempt) makes no second attempt;
+  - a citing `next_page` on a foreign host is still refused, and a 3xx is still not followed, with
+    the stop event passed;
   - `processed` for depth 2 counts the leaves;
   - existing `test_openalex_partial.py` quota tests keep passing; the one that asserts a detail
     fetch after a quota-stopped citing fetch (`test_keyword_citing_quota_keeps_the_partial_candidates`)
@@ -554,9 +643,11 @@ thread (PY-08), owner decision; thread split: controller ruling (pre-flight 1).*
   result mapping). No pool thread touches `self.db` or any connection.
 - **The main thread does every DB access**, as futures complete: `_record_raw_download`,
   `apply_enriched_metadata`, `mark_metadata_failed`, `reset_enrich_claim`, `enqueue_for_download`,
-  and the yield queries (`_has_pending_corpus_download_jobs`, `_has_pending_interactive_jobs`, run
-  before each new submission, at most once per completion, as often as today's once per two
-  items). There is no shared connection across threads; `self.db_lock` is no longer needed on this
+  and the yield queries (`_has_pending_corpus_download_jobs`, `_has_pending_interactive_jobs`).
+  Yield timing (controller ruling, pre-flight 2): the first `in_flight` items (two by default) are
+  submitted without a yield check, as today's first wave starts before any check
+  (`worker.py:1330-1335`; `test_cli_download_leases.py:787` expects that with a download already
+  pending); after that the yield queries run before each refill, at most once per completion. There is no shared connection across threads; `self.db_lock` is no longer needed on this
   path (it stays where other code uses it).
 - **Tracking and latches, as today:** the pool task runs `_tracked_enrich` (its own
   `_item_running("enrich", id)` context) and then, on no match, the fetch inside a second,
@@ -585,7 +676,9 @@ thread (PY-08), owner decision; thread split: controller ruling (pre-flight 1).*
   - a latch raised between a fetch and its record writes nothing for that item and discards its
     staged file;
   - the yield and latch tests in `test_cli_download_leases.py` and `test_hung_items.py` keep
-    passing.
+    passing, including `:787` (the first two items start although a download job is pending);
+  - with four items and a download job enqueued after the first completes, the yield query runs
+    before the refill and the third and fourth items are released unstarted.
 
 **D11. Crossref/OpenAlex first, Semantic Scholar as the fallback (PY-28), owner decision; credit
 and field disclosure: controller ruling (pre-flight 1).**
@@ -608,8 +701,10 @@ and field disclosure: controller ruling (pre-flight 1).**
 - **No provider claim.** The enrichment payload has no `metadata_source_type`
   (`_build_enrichment_payload`, `OpenAlexScraper.py:1012`), so `apply_enriched_metadata` stores the
   existing `metadata_source` or `"enrichment"` (`db_manager.py:1645`); this phase does not change
-  that, and `metadata_source` does not show which provider matched. The provider is visible in the
-  enrichment diagnostics and logs only.
+  that, and `metadata_source` does not show which provider matched. Nor do the diagnostics
+  (controller ruling, pre-flight 2): `attempted_steps` lists the searches that ran, not the
+  winner, and candidate logging is debug-gated (`RAG_FEEDER_MATCH_DEBUG`). This phase makes no
+  claim about where the winning provider can be seen.
 - User-visible: references that Crossref or OpenAlex match no longer wait on Semantic Scholar's
   1 request/s limit, so raising the worker count speeds up enrichment.
 - Tests, `test_hygiene.py` next to the existing fake searcher (`:362`), a fake searcher recording the
@@ -654,18 +749,21 @@ Six tasks. Tasks 1, 2, 3 and 4 edit `backend/src/app.js`: in that order (Task 4 
 id to the extraction route that Task 3 changes). Tasks 5 and 6 both edit
 `dl_lit/OpenAlexScraper.py` (different functions): 5 then 6; both can run beside Tasks 1–4.
 
-1. **Corpus list keys and labels:** D1, D2, D3 (`corpusList.js`, `app.js` schema call next to
-   `:1033`, `index.js` refresh start; `corpus-list.test.js`, new `corpus-sort-keys.test.js`).
+1. **Corpus list keys and labels:** D1, D2, D3 (`corpusList.js`, `backend/scripts/corpus_list.py`
+   (marker tie-break), `app.js` schema call next to `:1033`, `index.js` refresh start;
+   `corpus-list.test.js`, `fixtures/corpus-list.sql`, new `corpus-sort-keys.test.js`).
 2. **Hot statements and the Kantropos browse:** D4, D5 (`dbHelpers.js`, `pipelineReads.js`,
    `app.js` auth helpers, live-refresh routes and `listPendingKantroposWorkItems`; new
    `hot-statements.test.js`, `kantropos-browse.test.js`, `db-helpers.test.js`).
 3. **Upload names and per-corpus extraction:** D6, D7 (`app.js` upload storage and extraction route;
-   `staged-uploads.test.js`, `extraction-models-route.test.js` or new
-   `extraction-corpora.test.js`).
+   `dl_lit/APIscraper_v2.py` directory walk; `staged-uploads.test.js`,
+   `extraction-models-route.test.js` or new `extraction-corpora.test.js`,
+   `test_apiscraper_v2_args.py` or new `test_apiscraper_dir_walk.py`).
 4. **Extraction attempts:** D8 (`app.js` extraction route, events and the attempts endpoint;
-   `lib/api.js`; `App.svelte`; new `extraction-attempts.test.js`, `seed-upload.spec.ts`).
+   `logSocket.js` targeted delivery; `lib/api.js`; `App.svelte`; new `extraction-attempts.test.js`, `seed-upload.spec.ts`).
 5. **Keyword expansion:** D9 (`backend/scripts/keyword_search.py`, `dl_lit/OpenAlexScraper.py`
-   `fetch_referenced_work_details`/`fetch_work_details_batch`/`fetch_citing_work_ids`; new
+   `fetch_referenced_work_details`/`fetch_work_details_batch`/`fetch_citing_work_ids`,
+   `dl_lit/utils.py` `openalex_request_json` stop check; new
    `test_keyword_expansion_batching.py`, `test_openalex_partial.py`).
 6. **Enrichment pool and source order:** D10, D11 (`backend/scripts/daemon/worker.py`,
    `dl_lit/OpenAlexScraper.py` `process_single_reference`; new `test_worker_enrich_pool.py`,
@@ -690,8 +788,11 @@ id to the extraction route that Task 3 changes). Tasks 5 and 6 both edit
 - Greps, from the worktree root after `git add -A`:
   - `git grep -n "statSync" -- backend/src/app.js` finds no use in the Kantropos browse path;
   - `git grep -n "RAG_FEEDER_ENRICH_WAVE_SIZE" -- backend/scripts` finds only the in-flight cap;
-  - `git grep -n "fetch_work_by_openalex_id" -- backend/scripts/keyword_search.py` finds its
-    definition and the seed resolution only, not `_crawl_direction`;
+  - `_crawl_direction` no longer calls `fetch_work_by_openalex_id` (controller ruling, pre-flight
+    2: checked in the body of `_crawl_direction` only, e.g.
+    `awk '/^def _crawl_direction/,/^def expand_references_recursive/' backend/scripts/keyword_search.py | grep -c fetch_work_by_openalex_id`
+    prints 0; `_collect_candidate_ids` keeps its call for `seed_expand.py`), plus the refresh
+    request-count test;
   - `git grep -n "per-page=50" -- dl_lit_project/dl_lit/OpenAlexScraper.py` finds nothing;
   - `git grep -n "refreshWorkSortKeys" -- backend/src/corpusList.js` finds no call inside
     `listCorpus`/`readCorpus`.
@@ -703,19 +804,26 @@ id to the extraction route that Task 3 changes). Tasks 5 and 6 both edit
   clause); `COALESCE` keeps results exact when keys are stale or the table is missing; the
   background refresh never waits for a lock and always restores the busy timeout; the default and
   `added` fast paths keep their index plans.
-- D3: page labels equal the full-map labels for every provenance path; the seed sort still uses
-  the whole filtered set.
+- D3: page labels equal the full-map labels for every provenance path, padded PDF keys included;
+  the marker tie-break is the same in JS and Python; the seed sort still uses the whole filtered set.
 - D4: only fixed SQL strings are cached; roles and membership are read per request.
 - D5: count semantics and `isFile()` unchanged; probes shared, globally capped, cache bounded.
 - D6: decoding before sanitization; chars above U+00FF and invalid UTF-8 kept; `clampUtf8Name`
   still cuts on code points.
-- D7: owner and corpus checks before any artifact path; strict, realpath-based boundaries;
-  `corpora/` never reused as legacy; every success path counts corpus-scoped rows.
-- D8: attempt ids gate every status change; terminal beats ack; exact corpus match; no path writes
-  another corpus's `localStorage`; the status endpoint confirms nothing about others' attempts.
-- D9: `per-page` equals the batch length; fields carried through; at most 8 in flight; no
-  submission after a quota error; phase 8's citing URL and redirect rules on the new path.
-- D10: no DB access from a pool thread; `ItemsLatched` and item tracking behave as today.
+- D7: owner and corpus checks before any artifact path; every existing component a real directory
+  and the deepest existing ancestor strictly inside the root, before any child starts; the sidecar
+  read only as a regular file; the Python walk skips symlinks; `corpora/` never reused as legacy;
+  every success path counts corpus-scoped rows.
+- D8: attempt ids gate every status change; attempt frames reach only the initiator; duplicate ids
+  refused before enqueue; no adoption of foreign attempts; a pending POST keeps the row busy and
+  sends no status request; terminal beats acks and status replies; exact corpus match; no path
+  writes another corpus's `localStorage`; the status endpoint confirms nothing about others'
+  attempts.
+- D9: `per-page` equals the batch length; fields carried through; at most 8 in flight; completed
+  futures inspected before each refill; the stop event checked before every page and every retry;
+  no submission after a quota error; phase 8's citing URL and redirect rules on the new path.
+- D10: no DB access from a pool thread; the first `in_flight` items start before any yield check;
+  `ItemsLatched` and item tracking behave as today.
 - D11: S2 still runs for every reference the others cannot match; diagnostics and the retry rule
   are unchanged; the credit and field changes are as disclosed.
 
@@ -763,3 +871,27 @@ id to the extraction route that Task 3 changes). Tasks 5 and 6 both edit
   claim for `metadata_source` (the payload has no provider tag, and this phase adds none).
 - **Non-goals, ruling (pre-flight 1):** BE-56, BE-57, FE-69 and FE-70 recorded as open security /
   session-correctness follow-ups with one-line fixes.
+- **D1, ruling (pre-flight 2):** `setImmediate` only after a committed batch that leaves stale rows;
+  after `SQLITE_BUSY` the job waits for the 5 s poll.
+- **D3, ruling (pre-flight 2):** PDF keys match through the loader's normalization (`trim(…, WS)`
+  against stripped keys); JS and Python marker loaders order `marked_at DESC, rowid DESC`; the
+  parity fixture pins padded keys and equal timestamps.
+- **D6, ruling (pre-flight 2):** `ignoreBOM: true`, with a BOM fixture.
+- **D7, ruling (pre-flight 2):** before spawning, Node lstat-checks every existing component of the
+  output and reuse paths (real directories, no symlinks) and requires the deepest existing
+  ancestor's realpath strictly inside the root's realpath; the sidecar is read only when lstat shows
+  a regular file; the Python PDF walk uses `os.walk(followlinks=False)` and skips symlinked files.
+  Tests: a missing leaf under a symlinked parent, a symlinked PDF inside a valid directory.
+- **D8, ruling (pre-flight 2):** attempt-bearing frames go only to the initiating user; no
+  unsolicited cross-tab adoption; duplicate attempt ids answer 409 before enqueue; the row stays
+  busy while its POST is pending; a status reply applies only to the same current attempt, and
+  terminal states win over it; an A→B→A test with the POST still held.
+- **D9, ruling (pre-flight 2):** a shared stop event checked before each page and each retry;
+  completed futures inspected for quota errors before refilling; the paging contract stated
+  against today's helper (`meta.next_page`) and the OpenAlex docs (`page`, `cursor`/`next_cursor`):
+  one citing request per parent, no cursor paging in this phase; the seven-credit claim restated as
+  at most 7 further HTTP attempts, one per in-flight request, no new page or retry; a multipage
+  citing quota-stop test; the acceptance grep scoped to `_crawl_direction`.
+- **D10, ruling (pre-flight 2):** the first two items start without a yield check; yields are
+  checked before each refill; the existing deferral test is kept.
+- **D11, ruling (pre-flight 2):** no claim that diagnostics identify the winning provider.
