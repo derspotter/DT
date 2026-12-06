@@ -34,10 +34,13 @@ describe('Kantropos browse read path', () => {
     dbPath = path.join(tmpDir, 'browse.db')
     fx.targetA = path.join(tmpDir, 'target-a')
     fx.targetB = path.join(tmpDir, 'target-b')
+    fx.targetC = path.join(tmpDir, 'target-c')
     fx.bibA = path.join(fx.targetA, 'metadata.bib')
     fx.bibB = path.join(fx.targetB, 'metadata.bib')
     fs.mkdirSync(fx.targetA, { recursive: true })
     fs.mkdirSync(fx.targetB, { recursive: true })
+    fs.mkdirSync(fx.targetC, { recursive: true })
+    fs.writeFileSync(path.join(fx.targetC, 'metadata.bib'), '')
     fs.writeFileSync(fx.bibA, ['a1', 'a2', 'a3'].map(bibEntry).join('\n'))
     fs.writeFileSync(fx.bibB, ['b1', 'b2'].map(bibEntry).join('\n'))
 
@@ -48,6 +51,7 @@ describe('Kantropos browse read path', () => {
     process.env.RAG_FEEDER_KANTROPOS_CORPORA = JSON.stringify([
       { id: 'target-a', name: 'Target A', path: fx.targetA },
       { id: 'target-b', name: 'Target B', path: fx.targetB },
+      { id: 'target-c', name: 'Target C', path: fx.targetC },
     ])
 
     appModule = await import('../src/app.js')
@@ -132,6 +136,29 @@ describe('Kantropos browse read path', () => {
       insertWork({ id: 301, title: 'Not downloaded', year: 2026, openalex: 'W3001', status: 'not_requested', file: 'none' })
       member(fx.c1, 301)
 
+      // Target C (D5): 30 pending works in one corpus; 24 files present, 5
+      // missing, 1 path a directory.
+      fx.c4 = Number(db.prepare('INSERT INTO corpora (name, owner_user_id) VALUES (?, ?)').run('Probe corpus', adminId).lastInsertRowid)
+      db.prepare("INSERT INTO user_corpora (user_id, corpus_id, role) VALUES (?, ?, 'owner')").run(adminId, fx.c4)
+      db.prepare(
+        `INSERT INTO corpus_kantropos_assignments (corpus_id, target_id, target_name, target_path, updated_by_user_id)
+         VALUES (?, 'target-c', 'Target C', ?, ?)`
+      ).run(fx.c4, fx.targetC, adminId)
+      fx.probePaths = []
+      for (let i = 0; i < 30; i += 1) {
+        const id = 401 + i
+        let file = 'present'
+        if (i >= 24 && i < 29) file = 'missing'
+        const filePath = insertWork({ id, title: `Probe ${id}`, year: 2000 + (i % 7), openalex: `W4${id}`, file })
+        if (i === 29) {
+          fs.unlinkSync(filePath)
+          fs.mkdirSync(filePath)
+        }
+        member(fx.c4, id)
+        fx.probePaths.push(filePath)
+      }
+      fx.probePathSet = new Set(fx.probePaths)
+
       fx.pageWorkIds = [201, 202, 205]
       fx.pendingFilePaths = new Set(
         db
@@ -178,6 +205,11 @@ describe('Kantropos browse read path', () => {
       fs.chmodSync(tmpDir, 0o755)
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
+  })
+
+  beforeEach(() => {
+    // Every test starts with an empty probe cache and the default bounds.
+    appModule.configureUpstreamFileProbe()
   })
 
   afterEach(() => {
@@ -305,10 +337,10 @@ describe('Kantropos browse read path', () => {
       return stmt
     })
     const probes = []
-    const statSync = fs.statSync.bind(fs)
-    jest.spyOn(fs, 'statSync').mockImplementation((...args) => {
+    const stat = fs.promises.stat.bind(fs.promises)
+    jest.spyOn(fs.promises, 'stat').mockImplementation((...args) => {
       probes.push({ path: args[0], inTransaction: db.inTransaction })
-      return statSync(...args)
+      return stat(...args)
     })
 
     let res
@@ -342,16 +374,123 @@ describe('Kantropos browse read path', () => {
   })
 
   test('missing upstream files are probed once per work without throwing', async () => {
-    const spy = jest.spyOn(fs, 'statSync')
+    const spy = jest.spyOn(fs.promises, 'stat')
     const res = await browse()
     expect(res.status).toBe(200)
     const pendingCalls = spy.mock.calls.filter(([arg]) => fx.pendingFilePaths.has(arg))
     expect(pendingCalls.length).toBe(fx.pendingFilePaths.size)
-    for (const call of pendingCalls) {
-      expect(call[1]).toEqual({ throwIfNoEntry: false })
-    }
     expect(pendingCalls.filter(([arg]) => arg === fx.w5Path).length).toBe(1)
-    expect(spy.mock.results.every((result) => result.type === 'return')).toBe(true)
+  })
+
+  describe('D5: async, shared, bounded file probes', () => {
+    const browseC = () => get('/api/kantropos/corpora/target-c/browse?pending_limit=10')
+    const statSpy = () => jest.spyOn(fs.promises, 'stat')
+    const probeCalls = (spy) => spy.mock.calls.filter(([arg]) => fx.probePathSet.has(String(arg))).length
+    // Lets queued probe continuations run; bounded, no timers.
+    const flush = async (rounds = 20) => {
+      for (let i = 0; i < rounds; i += 1) await new Promise((resolve) => setImmediate(resolve))
+    }
+
+    test('counts stay exact and the probes are async, one per file', async () => {
+      const statSync = jest.spyOn(fs, 'statSync')
+      const stat = statSpy()
+      const res = await browseC()
+      expect(res.status).toBe(200)
+      expect(res.body.summary.pending_items_count).toBe(24)
+      expect(res.body.summary.pending_skipped_missing_file).toBe(6)
+      expect(res.body.pending_items).toHaveLength(10)
+      expect(res.body.summary.pending_items_has_more).toBe(true)
+      expect(statSync.mock.calls.filter(([arg]) => fx.probePathSet.has(String(arg)))).toHaveLength(0)
+      expect(probeCalls(stat)).toBe(30)
+      const flagged = new Map(res.body.pending_items.map((item) => [item.work_id, item.file_missing]))
+      for (const [workId, missing] of flagged) {
+        expect(missing).toBe(workId >= 425)
+      }
+    })
+
+    test('two concurrent browses share the probes', async () => {
+      const stat = statSpy()
+      const [a, b] = await Promise.all([browseC(), browseC()])
+      expect([a.status, b.status]).toEqual([200, 200])
+      expect([a.body.summary.pending_items_count, b.body.summary.pending_items_count]).toEqual([24, 24])
+      expect(probeCalls(stat)).toBe(30)
+    })
+
+    test('a browse within 60 s probes nothing; past 60 s it probes again', async () => {
+      let now = 1_000_000
+      appModule.configureUpstreamFileProbe({ now: () => now })
+      const stat = statSpy()
+      await browseC()
+      expect(probeCalls(stat)).toBe(30)
+      now += 59_999
+      const warm = await browseC()
+      expect(warm.body.summary.pending_skipped_missing_file).toBe(6)
+      expect(probeCalls(stat)).toBe(30)
+      now += 2
+      const expired = await browseC()
+      expect(expired.body.summary.pending_skipped_missing_file).toBe(6)
+      expect(probeCalls(stat)).toBe(60)
+    })
+
+    test('no more than 16 stats are outstanding', async () => {
+      const probe = appModule.configureUpstreamFileProbe()
+      const resolvers = []
+      let outstanding = 0
+      let maxOutstanding = 0
+      jest.spyOn(fs.promises, 'stat').mockImplementation(() => {
+        outstanding += 1
+        maxOutstanding = Math.max(maxOutstanding, outstanding)
+        return new Promise((resolve) => {
+          resolvers.push(() => {
+            outstanding -= 1
+            resolve({ isFile: () => true })
+          })
+        })
+      })
+      const results = fx.probePaths.map((filePath) => appModule.probeUpstreamFile(filePath))
+      await flush()
+      expect(resolvers).toHaveLength(16)
+      expect(probe.outstanding()).toBe(16)
+      // A finished stat hands its slot to exactly one queued probe.
+      resolvers[0]()
+      await flush()
+      expect(resolvers).toHaveLength(17)
+      expect(outstanding).toBe(16)
+      let released = 1
+      while (released < resolvers.length) {
+        const batch = resolvers.slice(released)
+        released += batch.length
+        for (const release of batch) release()
+        await flush()
+        expect(outstanding).toBeLessThanOrEqual(16)
+      }
+      expect(released).toBe(30)
+      expect(await Promise.all(results)).toEqual(Array(30).fill(true))
+      expect(maxOutstanding).toBe(16)
+    })
+
+    test('a stat that never resolves holds at most 16 in flight', async () => {
+      appModule.configureUpstreamFileProbe()
+      const stat = jest.spyOn(fs.promises, 'stat').mockImplementation(() => new Promise(() => {}))
+      fx.probePaths.forEach((filePath) => appModule.probeUpstreamFile(filePath))
+      await flush()
+      expect(stat).toHaveBeenCalledTimes(16)
+    })
+
+    test('the cache never holds more than maxEntries', async () => {
+      const probe = appModule.configureUpstreamFileProbe({ maxEntries: 10 })
+      const stat = statSpy()
+      for (const filePath of fx.probePaths) {
+        await appModule.probeUpstreamFile(filePath)
+        expect(probe.cacheSize()).toBeLessThanOrEqual(10)
+      }
+      expect(probe.cacheSize()).toBe(10)
+      // The 10 newest entries are kept: re-probing them stats nothing.
+      for (const filePath of fx.probePaths.slice(20)) await appModule.probeUpstreamFile(filePath)
+      expect(probeCalls(stat)).toBe(30)
+      await appModule.probeUpstreamFile(fx.probePaths[0])
+      expect(probeCalls(stat)).toBe(31)
+    })
   })
 
   test('metadata.bib is read once until it changes, asynchronously, and only for the browsed target', async () => {

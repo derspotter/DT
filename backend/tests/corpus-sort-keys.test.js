@@ -417,12 +417,24 @@ describe('startWorkSortKeyRefresh', () => {
     const { db, file } = buildDb(50, { refresh: false, wal: false })
     const other = new Database(file)
     db.pragma('busy_timeout = 15000')
-    // busy_timeout in force whenever the job prepares a statement.
+    // busy_timeout in force whenever the job runs a statement. Execution, not
+    // prepare, is watched: tableExists' statement is cached per connection.
     const seen = []
-    const original = db.prepare.bind(db)
-    db.prepare = (sql) => {
-      if (!/^PRAGMA/i.test(sql)) seen.push({ sql, timeout: original('PRAGMA busy_timeout').pluck().get() })
-      return original(sql)
+    const proto = Object.getPrototypeOf(db.prepare('SELECT 1'))
+    const originals = { get: proto.get, all: proto.all, run: proto.run }
+    let reading = false
+    for (const method of Object.keys(originals)) {
+      proto[method] = function (...args) {
+        if (this.database === db && !reading && !/^PRAGMA/i.test(this.source)) {
+          reading = true
+          try {
+            seen.push({ sql: this.source, timeout: db.pragma('busy_timeout', { simple: true }) })
+          } finally {
+            reading = false
+          }
+        }
+        return originals[method].apply(this, args)
+      }
     }
     jest.useFakeTimers()
     const job = startWorkSortKeyRefresh(db)
@@ -442,7 +454,7 @@ describe('startWorkSortKeyRefresh', () => {
       expect(db.pragma('busy_timeout', { simple: true })).toBe(15000)
     } finally {
       job.stop()
-      delete db.prepare
+      Object.assign(proto, originals)
       other.close()
       db.close()
     }

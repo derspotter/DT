@@ -1,8 +1,31 @@
-// Schema probes and JSON parsing shared by the backend read paths. Nothing is
-// cached: scripts add columns and tables at run time.
+// Schema probes and JSON parsing shared by the backend read paths. Probe
+// results are never cached (scripts add columns and tables at run time); only
+// the prepared statements are.
+
+// One prepared statement per connection and SQL text, for the statements that
+// run on every request or poll (D4). Only fixed SQL goes through it: a literal
+// with ? parameters, or one of a few schema/scope variants. SQL built from
+// request values (an IN list per id count) stays inline, so the cache holds a
+// small fixed set. SQLite recompiles a cached statement after a schema change.
+// Callers use .get/.all/.run only, never .iterate, .pluck or .raw.
+const statementCache = new WeakMap()
+
+export function cachedStatement(db, sql) {
+  let perDb = statementCache.get(db)
+  if (!perDb) {
+    perDb = new Map()
+    statementCache.set(db, perDb)
+  }
+  let statement = perDb.get(sql)
+  if (!statement) {
+    statement = db.prepare(sql)
+    perDb.set(sql, statement)
+  }
+  return statement
+}
 
 export function tableExists(db, name) {
-  return Boolean(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name = ?").get(name))
+  return Boolean(cachedStatement(db, "SELECT name FROM sqlite_master WHERE type='table' AND name = ?").get(name))
 }
 
 export function listTableColumns(db, table) {
@@ -10,8 +33,10 @@ export function listTableColumns(db, table) {
   return db.prepare(`PRAGMA table_info(${table})`).all().map((row) => String(row.name || ''))
 }
 
+// The table-valued pragma takes the table as a parameter, so one statement
+// serves every table (the backlog counts probe it on each recompute).
 export function tableHasColumn(db, table, column) {
-  return db.prepare(`PRAGMA table_info(${table})`).all().some((row) => row.name === column)
+  return Boolean(cachedStatement(db, 'SELECT 1 FROM pragma_table_info(?) WHERE name = ?').get(table, column))
 }
 
 // '' / null / undefined give the fallback; an object passes through; a parse

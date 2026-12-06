@@ -16,7 +16,7 @@ import jwt from 'jsonwebtoken';
 import nodemailer from 'nodemailer';
 import { bucketCounts, listDownloads, listIngestRuns, readIngestStats, readWorkStateCounts, workStatus } from './pipelineReads.js';
 import { listCorpus, corpusStageStatuses, ensureWorkSortKeys } from './corpusList.js';
-import { tableExists, listTableColumns, parseJson } from './dbHelpers.js';
+import { cachedStatement, tableExists, listTableColumns, parseJson } from './dbHelpers.js';
 import { normalizeDoi, normalizeOpenAlexId } from './identifiers.js';
 import { createPythonRunner } from './pythonProcess.js';
 import { createTicketStore } from './downloadTickets.js';
@@ -1293,8 +1293,7 @@ function listCorporaForUser(db, userId) {
 
 function getCorpusRoleForUser(db, userId, corpusId) {
   if (!userId || !corpusId) return null;
-  return db
-    .prepare('SELECT role FROM user_corpora WHERE user_id = ? AND corpus_id = ?')
+  return cachedStatement(db, 'SELECT role FROM user_corpora WHERE user_id = ? AND corpus_id = ?')
     .get(userId, corpusId)?.role;
 }
 
@@ -1313,7 +1312,7 @@ export function resolveCorpusRole(db, user, corpusId, authConfig = resolveAuthCo
   const id = normalizeCorpusId(corpusId);
   if (!user || !id) return null;
   if (isAdminUser(user, authConfig)) {
-    return db.prepare('SELECT 1 FROM corpora WHERE id = ?').get(id) ? 'admin' : null;
+    return cachedStatement(db, 'SELECT 1 FROM corpora WHERE id = ?').get(id) ? 'admin' : null;
   }
   return getCorpusRoleForUser(db, user.id, id) || null;
 }
@@ -1324,11 +1323,12 @@ export function resolveCorpusRole(db, user, corpusId, authConfig = resolveAuthCo
 export function ensureLastCorpus(db, user, authConfig = resolveAuthConfig()) {
   const stored = user?.last_corpus_id || null;
   if (stored && resolveCorpusRole(db, user, stored, authConfig)) return stored;
-  const next = db
-    .prepare('SELECT corpus_id FROM user_corpora WHERE user_id = ? ORDER BY created_at DESC, corpus_id DESC LIMIT 1')
-    .get(user.id)?.corpus_id || null;
+  const next = cachedStatement(
+    db,
+    'SELECT corpus_id FROM user_corpora WHERE user_id = ? ORDER BY created_at DESC, corpus_id DESC LIMIT 1'
+  ).get(user.id)?.corpus_id || null;
   if (next !== stored) {
-    db.prepare('UPDATE users SET last_corpus_id = ? WHERE id = ?').run(next, user.id);
+    cachedStatement(db, 'UPDATE users SET last_corpus_id = ? WHERE id = ?').run(next, user.id);
   }
   return next;
 }
@@ -1792,8 +1792,9 @@ function listImportedKantroposWorkItems(db, target, limit = null) {
 // the summary and the page disagree. Pass 1 reads only ids, paths and corpora of
 // every downloaded work of the assigned corpora and counts them; pass 2 reads the
 // full rows of the first pendingLimit pending works. The file probes run after
-// the transaction, once per distinct work.
-function listPendingKantroposWorkItems(db, targetId, importedWorkIdSet, pendingLimit) {
+// the transaction, asynchronously, once per distinct work (shared, capped and
+// cached by probeUpstreamFile).
+async function listPendingKantroposWorkItems(db, targetId, importedWorkIdSet, pendingLimit) {
   const pendingCountByCorpus = new Map();
   const downloadedCountByCorpus = new Map();
   if (!tableExists(db, 'corpus_kantropos_assignments')) {
@@ -1849,9 +1850,11 @@ function listPendingKantroposWorkItems(db, targetId, importedWorkIdSet, pendingL
   // Flag rather than hide them: they stay visible and in the graph, but do
   // not count towards the "N pending" promise.
   const missingFileWorkIds = new Set();
-  for (const [workId, filePath] of pendingFiles) {
-    if (!upstreamFileIsPresent(filePath)) missingFileWorkIds.add(workId);
-  }
+  await Promise.all(
+    [...pendingFiles].map(async ([workId, filePath]) => {
+      if (!(await probeUpstreamFile(filePath))) missingFileWorkIds.add(workId);
+    })
+  );
 
   const itemsByWorkId = new Map();
   for (const row of pageRows) {
@@ -1896,14 +1899,64 @@ function listPendingKantroposWorkItems(db, targetId, importedWorkIdSet, pendingL
   };
 }
 
-function upstreamFileIsPresent(filePath) {
-  const raw = String(filePath || '').trim();
-  if (!raw) return false;
+// Upstream file presence for the Kantropos browse (D5): stat(...).isFile(); a
+// directory or any error counts as missing. Probes of one path share a single
+// in-flight stat, at most maxInFlight stats run at once across all requests,
+// and results are cached for ttlMs, at most maxEntries of them (oldest
+// inserted evicted first). A file that appears or disappears shows up to ttlMs
+// late.
+const UPSTREAM_PROBE_DEFAULTS = { ttlMs: 60_000, maxEntries: 100_000, maxInFlight: 16, now: () => Date.now() };
+
+function newUpstreamProbeState(options) {
+  return { ...options, cache: new Map(), inFlight: new Map(), active: 0, waiting: [] };
+}
+
+let upstreamProbe = newUpstreamProbeState(UPSTREAM_PROBE_DEFAULTS);
+
+// Test hook: replaces the bounds and clock and resets every probe state.
+// Returns read-only views of the new state.
+export function configureUpstreamFileProbe(options = {}) {
+  const state = newUpstreamProbeState({ ...UPSTREAM_PROBE_DEFAULTS, ...options });
+  upstreamProbe = state;
+  return { cacheSize: () => state.cache.size, outstanding: () => state.active };
+}
+
+// A freed slot passes straight to the next waiter, so a newcomer cannot slip
+// in between and exceed the cap.
+async function statIsFile(state, filePath) {
+  if (state.active < state.maxInFlight) state.active += 1;
+  else await new Promise((resolve) => state.waiting.push(resolve));
   try {
-    return fs.statSync(raw, { throwIfNoEntry: false })?.isFile() === true;
+    return (await fs.promises.stat(filePath)).isFile() === true;
   } catch {
     return false;
+  } finally {
+    const next = state.waiting.shift();
+    if (next) next();
+    else state.active -= 1;
   }
+}
+
+export function probeUpstreamFile(filePath) {
+  const raw = String(filePath || '').trim();
+  if (!raw) return Promise.resolve(false);
+  const key = path.resolve(raw);
+  const state = upstreamProbe;
+  const hit = state.cache.get(key);
+  if (hit) {
+    if (state.now() - hit.at < state.ttlMs) return Promise.resolve(hit.present);
+    state.cache.delete(key);
+  }
+  const pending = state.inFlight.get(key);
+  if (pending) return pending;
+  const probe = statIsFile(state, key).then((present) => {
+    state.inFlight.delete(key);
+    state.cache.set(key, { present, at: state.now() });
+    while (state.cache.size > state.maxEntries) state.cache.delete(state.cache.keys().next().value);
+    return present;
+  });
+  state.inFlight.set(key, probe);
+  return probe;
 }
 
 async function buildKantroposBrowsePayload(db, targetId, options = {}) {
@@ -1917,7 +1970,7 @@ async function buildKantroposBrowsePayload(db, targetId, options = {}) {
   const currentItemsCount = listImportedKantroposWorkItemCount(db, target);
   const importedWorkIdSet = listImportedKantroposWorkIdSet(db, target);
   const currentItems = listImportedKantroposWorkItems(db, target, currentLimit);
-  const pending = listPendingKantroposWorkItems(db, targetId, importedWorkIdSet, pendingLimit);
+  const pending = await listPendingKantroposWorkItems(db, targetId, importedWorkIdSet, pendingLimit);
   const pendingMissingFileCount = pending.missingFileCount;
   // "N pending" promises what will actually reach the RAG, so it excludes works
   // whose PDF is gone; those are reported separately (spec line 24).
@@ -1992,8 +2045,7 @@ function getCorpusKantroposAssignment(db, corpusId) {
 }
 
 export function getUserById(db, userId) {
-  return db
-    .prepare('SELECT id, username, email, account_status, last_corpus_id FROM users WHERE id = ?')
+  return cachedStatement(db, 'SELECT id, username, email, account_status, last_corpus_id FROM users WHERE id = ?')
     .get(userId);
 }
 
@@ -3103,13 +3155,12 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
       };
     }
 
-    const rows = authDb
-      .prepare(
-        `SELECT daemon_name, worker_id, status, details_json, last_seen_at
-         FROM daemon_heartbeat
-         WHERE daemon_name IN ('pipeline', 'enrich', 'download')`
-      )
-      .all();
+    const rows = cachedStatement(
+      authDb,
+      `SELECT daemon_name, worker_id, status, details_json, last_seen_at
+       FROM daemon_heartbeat
+       WHERE daemon_name IN ('pipeline', 'enrich', 'download')`
+    ).all();
 
     if (!rows || rows.length === 0) {
       return {
@@ -3166,8 +3217,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
     const status = readPipelineDaemonStatus();
     if (isStubMode() || isAdminUser(req.user, authConfig) || !status.workers) return status;
     const memberCorpusIds = new Set(
-      authDb
-        .prepare('SELECT corpus_id FROM user_corpora WHERE user_id = ?')
+      cachedStatement(authDb, 'SELECT corpus_id FROM user_corpora WHERE user_id = ?')
         .all(req.user?.id)
         .map((row) => Number(row.corpus_id))
     );
@@ -6121,6 +6171,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
         params.push(...requestedTypes);
       }
 
+      // Built from the requested ids and types: prepared per request, never cached (D4).
       const rows = authDb
         .prepare(
           `SELECT id, corpus_id, job_type, status, parameters_json, result_json, created_at, started_at, finished_at
