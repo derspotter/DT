@@ -52,11 +52,11 @@ afterAll(() => {
 
 let fileSeq = 0
 // A WAL database with `n` works, all in corpus 1, integer years >= 1950.
-function buildDb(n = 1000, { keys = true, refresh = true } = {}) {
+function buildDb(n = 1000, { keys = true, refresh = true, wal = true } = {}) {
   fileSeq += 1
   const file = path.join(tempDir, `keys-${fileSeq}.db`)
   const db = new Database(file)
-  db.pragma('journal_mode = WAL')
+  if (wal) db.pragma('journal_mode = WAL')
   db.exec(SCHEMA)
   const work = db.prepare(`INSERT INTO works (id, title, authors, year, source, metadata_status, download_status, created_at)
     VALUES (?, ?, ?, ?, ?, ?, 'not_requested', '2025-01-01')`)
@@ -313,16 +313,26 @@ test('a refresh computes at most 1,000 stale rows per call', () => {
   }
 })
 
+test('the refresh limit is clamped to 1..1000; a non-finite or < 1 limit means 1000', () => {
+  const { db } = buildDb(9000, { refresh: false })
+  try {
+    expect(refreshWorkSortKeys(db, { limit: 10 }).updated).toBe(10)
+    expect(refreshWorkSortKeys(db, { limit: 5000 }).updated).toBe(1000)
+    for (const limit of [-1, 0, 0.5, Number.NaN, Number.POSITIVE_INFINITY, 'abc', null]) {
+      expect([limit, refreshWorkSortKeys(db, { limit }).updated]).toEqual([limit, 1000])
+    }
+  } finally {
+    db.close()
+  }
+})
+
 test('a refresh against a held write lock returns busy at once, writes nothing and restores busy_timeout', () => {
   const { db, file } = buildDb(50, { refresh: false })
   const other = new Database(file)
   try {
     db.pragma('busy_timeout = 15000')
     other.exec('BEGIN IMMEDIATE')
-    const started = Date.now()
-    const result = refreshWorkSortKeys(db)
-    expect(Date.now() - started).toBeLessThan(1000)
-    expect(result).toMatchObject({ updated: 0, busy: true })
+    expect(refreshWorkSortKeys(db)).toEqual({ updated: 0, busy: true, remaining: true })
     expect(db.pragma('busy_timeout', { simple: true })).toBe(15000)
     other.exec('ROLLBACK')
     expect(staleCount(db)).toBe(50)
@@ -340,14 +350,16 @@ describe('startWorkSortKeyRefresh', () => {
   test('chains batches with setImmediate until no stale row remains, then polls', () => {
     const { db } = buildDb(2500, { refresh: false })
     jest.useFakeTimers()
-    const started = Date.now()
     const job = startWorkSortKeyRefresh(db)
     try {
+      // Startup waits for the delayed poll.
+      jest.advanceTimersByTime(4999)
       expect(staleCount(db)).toBe(2500)
-      // One batch per immediate, with no clock advance between them
-      // (runOnlyPendingTimers runs the one immediate the last batch queued).
-      jest.advanceTimersByTime(0)
+      jest.advanceTimersByTime(1)
       expect(staleCount(db)).toBe(1500)
+      const started = Date.now()
+      // One batch per immediate, with no poll delay between them
+      // (runOnlyPendingTimers runs the one immediate the last batch queued).
       jest.runOnlyPendingTimers()
       expect(staleCount(db)).toBe(500)
       jest.runOnlyPendingTimers()
@@ -372,7 +384,7 @@ describe('startWorkSortKeyRefresh', () => {
     const job = startWorkSortKeyRefresh(db)
     try {
       other.exec('BEGIN IMMEDIATE')
-      jest.advanceTimersByTime(0)
+      jest.advanceTimersByTime(5000)
       other.exec('ROLLBACK')
       expect(staleCount(db)).toBe(2500)
       jest.advanceTimersByTime(4999)
@@ -384,6 +396,42 @@ describe('startWorkSortKeyRefresh', () => {
       expect(staleCount(db)).toBe(0)
     } finally {
       job.stop()
+      other.close()
+      db.close()
+    }
+  })
+
+  test('the delayed probe never waits on a lock: busy counts as busy and reuses the poll', () => {
+    // Rollback-journal mode: an exclusive lock blocks readers too.
+    const { db, file } = buildDb(50, { refresh: false, wal: false })
+    const other = new Database(file)
+    db.pragma('busy_timeout = 15000')
+    // busy_timeout in force whenever the job prepares a statement.
+    const seen = []
+    const original = db.prepare.bind(db)
+    db.prepare = (sql) => {
+      if (!/^PRAGMA/i.test(sql)) seen.push({ sql, timeout: original('PRAGMA busy_timeout').pluck().get() })
+      return original(sql)
+    }
+    jest.useFakeTimers()
+    const job = startWorkSortKeyRefresh(db)
+    try {
+      other.exec('BEGIN EXCLUSIVE')
+      jest.advanceTimersByTime(5000)
+      expect(seen.length).toBeGreaterThan(0)
+      expect(seen.every((entry) => entry.timeout === 0)).toBe(true)
+      expect(db.pragma('busy_timeout', { simple: true })).toBe(15000)
+      other.exec('ROLLBACK')
+      expect(staleCount(db)).toBe(50)
+      // No hot retry: the next attempt is the next poll.
+      jest.advanceTimersByTime(4999)
+      expect(staleCount(db)).toBe(50)
+      jest.advanceTimersByTime(1)
+      expect(staleCount(db)).toBe(0)
+      expect(db.pragma('busy_timeout', { simple: true })).toBe(15000)
+    } finally {
+      job.stop()
+      delete db.prepare
       other.close()
       db.close()
     }

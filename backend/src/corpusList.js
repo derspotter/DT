@@ -237,13 +237,40 @@ export function ensureWorkSortKeys(db) {
 
 const STALE_PROBE = 'SELECT 1 FROM work_sort_keys WHERE search_text IS NULL LIMIT 1'
 const isBusy = (error) => typeof error?.code === 'string' && error.code.startsWith('SQLITE_BUSY')
+const REFRESH_LIMIT = 1000
 
-// Computes up to `limit` stale keys in one write transaction. busy_timeout is 0
-// for the call (saved and restored), so a held write lock answers
-// { busy: true } at once instead of blocking the event loop.
-export function refreshWorkSortKeys(db, { limit = 1000 } = {}) {
+// Runs fn with busy_timeout 0 and restores the connection's timeout after, so
+// a held lock fails at once instead of blocking the event loop.
+function withoutBusyWait(db, fn) {
   const priorBusyTimeout = db.pragma('busy_timeout', { simple: true })
   db.pragma('busy_timeout = 0')
+  try {
+    return fn()
+  } finally {
+    db.pragma(`busy_timeout = ${Number(priorBusyTimeout)}`)
+  }
+}
+
+// The background job's delayed probe: { stale, busy }, never waiting on a lock.
+function probeStaleWorkSortKeys(db) {
+  try {
+    return withoutBusyWait(db, () => ({ stale: tableExists(db, 'work_sort_keys') && Boolean(db.prepare(STALE_PROBE).get()), busy: false }))
+  } catch (error) {
+    if (isBusy(error)) return { stale: false, busy: true }
+    throw error
+  }
+}
+
+// Computes up to `limit` (1..1000; anything else means 1000) stale keys in one
+// write transaction, with no lock wait: a held write lock answers
+// { busy: true } at once.
+export function refreshWorkSortKeys(db, { limit = REFRESH_LIMIT } = {}) {
+  const requested = Math.trunc(Number(limit))
+  const batchLimit = Number.isFinite(requested) && requested >= 1 ? Math.min(requested, REFRESH_LIMIT) : REFRESH_LIMIT
+  return withoutBusyWait(db, () => refreshBatch(db, batchLimit))
+}
+
+function refreshBatch(db, limit) {
   try {
     if (!tableExists(db, 'work_sort_keys')) return { updated: 0, busy: false, remaining: false }
     const batch = db.transaction(() => {
@@ -264,15 +291,14 @@ export function refreshWorkSortKeys(db, { limit = 1000 } = {}) {
   } catch (error) {
     if (isBusy(error)) return { updated: 0, busy: true, remaining: true }
     throw error
-  } finally {
-    db.pragma(`busy_timeout = ${Number(priorBusyTimeout)}`)
   }
 }
 
 // Background fill: after a committed batch that left stale rows, the next one
-// runs on setImmediate (requests are served in between); when none remain, or
-// after SQLITE_BUSY, the job waits for an unref'd poll timer whose probe is an
-// index lookup, so a held lock never causes a hot retry loop.
+// runs on setImmediate (requests are served in between). Startup, an idle
+// table and SQLITE_BUSY (batch or probe) all go through the unref'd delayed
+// poll, whose probe is an index lookup run without lock wait, so a held lock
+// never blocks the event loop or causes a hot retry loop.
 export function startWorkSortKeyRefresh(db, { pollMs = 5000 } = {}) {
   let stopped = false
   let immediate = null
@@ -303,15 +329,14 @@ export function startWorkSortKeyRefresh(db, { pollMs = 5000 } = {}) {
     if (stopped) return
     let stale = false
     try {
-      stale = tableExists(db, 'work_sort_keys') && Boolean(db.prepare(STALE_PROBE).get())
+      stale = probeStaleWorkSortKeys(db).stale
     } catch (error) {
-      if (!isBusy(error)) console.error(`[work-sort-keys] probe failed: ${error?.message ?? error}`)
+      console.error(`[work-sort-keys] probe failed: ${error?.message ?? error}`)
     }
     if (stale) run()
     else later()
   }
-  immediate = setImmediate(run)
-  immediate.unref?.()
+  later()
   return {
     stop() {
       stopped = true
