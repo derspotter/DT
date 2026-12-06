@@ -335,11 +335,12 @@ call; sharing and bounds: controller ruling (pre-flight 1).**
   (`stat(...).isFile() === true`; a directory or error counts as missing). After the read
   transaction, `listPendingKantroposWorkItems` becomes `async` and probes the distinct pending
   paths through a module-level prober:
-  - **shared in-flight probes:** a `Map<normalizedPath, Promise<boolean>>` (`path.resolve` of the
-    trimmed path), so concurrent browses of the same target wait on one probe per file;
+  - **shared in-flight probes:** a `Map<probeKey, Promise<boolean>>`, where the key is the exact
+    trimmed stored path (no `path.resolve` or other normalization; the same key is stat'ed), so
+    concurrent browses of the same target wait on one probe per file;
   - **global concurrency cap:** at most 16 `fs.promises.stat` calls in flight across all requests
     (a small counter-and-queue semaphore);
-  - **bounded cache:** `Map<normalizedPath, { present, at }>`, TTL 60 s, at most 100,000 entries;
+  - **bounded cache:** `Map<probeKey, { present, at }>`, TTL 60 s, at most 100,000 entries;
     on overflow the oldest-inserted entries go first (the `Map`'s insertion order); expired
     entries are dropped when read.
 - `buildKantroposBrowsePayload` already is `async`; its caller awaits it.
@@ -401,8 +402,10 @@ controller ruling (pre-flight 2).**
   validation and staged-owner check (`app.js:4477-4501`) run first; the artifact lookup comes
   after them.
 - **Per-corpus pages.** A run's pages live in `BIB_OUTPUT_DIR/corpora/<corpusTag>/<baseName>`
-  (`corpusTag` as today: the id or `none`). `get_bib_pages.py` gets
-  `--output-dir BIB_OUTPUT_DIR/corpora/<corpusTag>`; the scraper's `--input-dir` and the
+  (`corpusTag` as today: the id or `none`). `get_bib_pages.py` gets the checked page directory
+  itself, `--output-dir BIB_OUTPUT_DIR/corpora/<corpusTag>/<baseName>` (an `--output-dir` whose
+  last component equals the PDF's stem is written into directly, so producer and route agree
+  even for a stem equal to the corpus id); the scraper's `--input-dir` and the
   `source_metadata.json` reads use the same directory.
 - **Fresh root (controller ruling, pre-flight 3).** Start-up creates only `BIB_OUTPUT_DIR`
   (`app.js:2848`). After the authorization checks and before enqueue, the route runs
@@ -447,8 +450,11 @@ controller ruling (pre-flight 2).**
 - **Reuse rule** (upload gone, `!inputExists`, `:4510-4514`, `:4678-4720`): the corpus's own
   directory first; else the legacy shared `BIB_OUTPUT_DIR/<baseName>`, only when its realpath is a
   strict descendant of `BIB_OUTPUT_DIR` and not inside `BIB_OUTPUT_DIR/corpora` (and
-  `baseName !== 'corpora'`). Another corpus's directory under `corpora/` is never reused. Legacy
-  directories are not moved or deleted.
+  `baseName !== 'corpora'`). Another corpus's directory under `corpora/` is never reused. A
+  directory is a candidate only when the scraper would find an input in it (its
+  `_list_input_pdfs` rule: a regular, non-hidden file ending in lowercase `.pdf`, no symlink,
+  walking non-hidden subdirectories), so a directory the scraper would skip never wins
+  (final review). Legacy directories are not moved or deleted.
 - **Documented consequence:** after the deploy, if the upload is gone and only corpus A has
   extracted pages, an extraction into B answers 404 (`EXTRACTION_UPLOAD_MISSING`). Staged uploads
   are never pruned today, so this needs a manual deletion.
@@ -485,7 +491,7 @@ controller ruling (pre-flight 2).**
     (on `5260a9e` there is no such check); a `source_metadata.json` that is a symlink is not read;
   - fresh root (controller ruling, pre-flight 3): with `BIB_OUTPUT_DIR` empty (no `corpora/`), the
     first extraction succeeds, `corpora/` exists afterwards as a real directory, and
-    `get_bib_pages.py` received `--output-dir …/corpora/<id>`;
+    `get_bib_pages.py` received `--output-dir …/corpora/<id>/<baseName>`;
   - Python, `test_apiscraper_v2_args.py` (or a new `test_apiscraper_dir_walk.py`): in a valid
     input directory holding `a.pdf`, a symlink `b.pdf` to a PDF elsewhere and a symlinked
     subdirectory with `c.pdf`, the directory mode processes only `a.pdf` (on `5260a9e`: all
@@ -1076,7 +1082,7 @@ id to the extraction route that Task 3 changes). Tasks 5 and 6 both edit
   **Ruling (pre-flight 1):** only fixed SQL shapes are cached; jobs-summary's dynamic statement
   stays inline; membership and roles are queried on every request.
 - **D5 (BE-11), call:** keep the missing-file count exact, probe asynchronously.
-  **Ruling (pre-flight 1):** shared in-flight probes by normalized path, a global cap of 16, a
+  **Ruling (pre-flight 1):** shared in-flight probes by the exact trimmed stored path, a global cap of 16, a
   60 s TTL plus a 100,000-entry bound, `isFile()` kept; up to 60 s lag and phase 6's cold async
   cost (1.4 s wall for 24k paths) accepted.
 - **D6 (FE-72), ruling (pre-flight 1):** multer 2.0.2 does not pass `defParamCharset`, so a fatal
