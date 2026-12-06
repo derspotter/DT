@@ -179,8 +179,9 @@ def fetch_citing_work_ids(
     url = f"{openalex_url}&select={select_fields}&per-page=100"
     if api_key:
         url = f"{url}&api_key={quote_plus(api_key)}"
-    # Sent as an encoded parameter: a caller-supplied value can never add query parameters.
-    request_params = {'mailto': mailto} if mailto else None
+    # Sent as encoded parameters on every page: a caller-supplied mailto can never add query
+    # parameters, and a validated next_page keeps the caller's key (it carries none itself).
+    request_params = {key: value for key, value in (('mailto', mailto), ('api_key', api_key)) if value} or None
     page = 1
 
     print(f"Fetching citing works from: {_redact_api_key(cited_by_url)} (max: {max_citations})")

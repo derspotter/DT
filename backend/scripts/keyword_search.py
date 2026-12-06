@@ -428,21 +428,44 @@ _CRAWL_BATCH = 100
 _CRAWL_RANK_SELECT = 'id,cited_by_count,publication_date'
 
 
+class _TerminatingFlag:
+    """Set by the SIGTERM handler. A plain attribute, so the handler takes no lock: it may
+    interrupt the main thread anywhere, even inside a crawl's own ``Event.set()``."""
+
+    __slots__ = ('value',)
+
+    def __init__(self):
+        self.value = False
+
+    def set(self):
+        self.value = True
+
+    def is_set(self):
+        return self.value
+
+
+_TERMINATING = _TerminatingFlag()
+
+
+class _CrawlStopEvent(threading.Event):
+    """A crawl's stop: its own event (quota) or the process-wide ``_TERMINATING`` (SIGTERM).
+
+    Every stop check (before and after the limiter, the limiter's and the backoff's waits, the
+    refill) goes through ``is_set``/``wait``. A wait already in progress when SIGTERM arrives ends
+    when the unwinding crawl sets its own event (``_crawl_direction``'s ``except BaseException``).
+    """
+
+    def is_set(self):
+        return threading.Event.is_set(self) or _TERMINATING.is_set()
+
+    def wait(self, timeout=None):
+        if self.is_set():
+            return True
+        return super().wait(timeout) or _TERMINATING.is_set()
+
+
 def _new_stop_event():
-    return threading.Event()
-
-
-# The stop events of the crawls running in this process; SIGTERM sets them before unwinding.
-_ACTIVE_STOP_EVENTS = set()
-_ACTIVE_STOP_LOCK = threading.Lock()
-
-
-def _stop_active_crawls():
-    """Set the stop event of every running crawl, so no worker starts another request."""
-    with _ACTIVE_STOP_LOCK:
-        events = list(_ACTIVE_STOP_EVENTS)
-    for event in events:
-        event.set()
+    return _CrawlStopEvent()
 
 
 def _id_batches(ids):
@@ -708,8 +731,6 @@ def _crawl_direction(
     level = 0
 
     pool = ThreadPoolExecutor(max_workers=_CRAWL_IN_FLIGHT)
-    with _ACTIVE_STOP_LOCK:
-        _ACTIVE_STOP_EVENTS.add(stop_event)
     try:
         while level_items:
             processed += len(level_items)  # leaves past max_depth too: they make no request
@@ -759,8 +780,6 @@ def _crawl_direction(
         raise
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
-        with _ACTIVE_STOP_LOCK:
-            _ACTIVE_STOP_EVENTS.discard(stop_event)
 
     return {
         'added': added,
@@ -1123,7 +1142,7 @@ def main():
             _emit({'event': 'progress', 'fetched': state['fetched'], 'expected': state['expected']})
 
         def on_sigterm(signum, frame):
-            _stop_active_crawls()  # no expansion request starts after the cancel
+            _TERMINATING.set()  # lock-free: no expansion request is admitted after the cancel
             db.finish_search_run(run_id, 'cancelled')
             db.close_connection()
             sys.exit(0)

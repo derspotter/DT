@@ -344,12 +344,13 @@ def test_upstream_crossref_url_is_replaced_and_redirects_are_not_followed(monkey
 
 # --- the pool: at most 8 in flight, a shared stop ---------------------------------------------
 
-def _count_submissions(monkeypatch, mod):
+def _count_submissions(monkeypatch, mod, events=None):
+    """Records, per executor submission, whether the crawl's own stop flag was already set."""
     submitted = []
 
     class CountingPool(mod.ThreadPoolExecutor):
         def submit(self, fn, *args, **kwargs):
-            submitted.append(fn)
+            submitted.append(bool(events) and threading.Event.is_set(events[0]))
             return super().submit(fn, *args, **kwargs)
 
     monkeypatch.setattr(mod, "ThreadPoolExecutor", CountingPool)
@@ -516,8 +517,8 @@ def test_a_worker_that_set_the_stop_before_its_future_completed_blocks_the_refil
                 release.set()
             return value
 
-    _capture_event(monkeypatch, mod, HoldEvent)
-    submitted = _count_submissions(monkeypatch, mod)
+    hold_events = _capture_event(monkeypatch, mod, HoldEvent)
+    submitted = _count_submissions(monkeypatch, mod, hold_events)
     others = _Admitted(7)
 
     def handler(call):
@@ -532,7 +533,9 @@ def test_a_worker_that_set_the_stop_before_its_future_completed_blocks_the_refil
     stats, _ = _crawl(mod, base, 1, 100, "downstream")
 
     assert seen == ["held"]  # the coordinator, woken by another future, saw the set event
-    assert len(submitted) == 8  # nothing submitted after the event, not even a future that would stop itself
+    # No HTTP admission after the stop. By ruling, the check-then-submit window is a residual: at
+    # most one future may be submitted after the stop, and it exits at its worker check.
+    assert submitted.count(True) <= 1 and submitted.count(False) == 8
     assert len(recorder.calls) == 8 and stats["quota_exhausted"] is True
 
 
@@ -750,7 +753,18 @@ def test_sigterm_sets_the_crawl_stop_and_no_request_is_admitted_after_it(monkeyp
     mod = _setup(monkeypatch, recorder)
     monkeypatch.setattr(mod, "get_global_rate_limiter", lambda: _Limiter())
     monkeypatch.setattr(utils, "_pause", lambda seconds, stop_event=None: stop_event.wait(GATE_TIMEOUT))
-    events = _capture_event(monkeypatch, mod)
+    admission = threading.local()
+
+    class SamplingStop(mod._CrawlStopEvent):
+        """Keeps, per thread, what the last stop check answered: for a request that reached HTTP,
+        that is its admission check (the one right after the limiter)."""
+
+        def is_set(self):
+            value = super().is_set()
+            admission.stopped = value
+            return value
+
+    events = _capture_event(monkeypatch, mod, SamplingStop)
     submitted = _count_submissions(monkeypatch, mod)
     base = [_work(f"W{i}") for i in range(1, 13)]
     main_thread = threading.main_thread().ident
@@ -758,7 +772,7 @@ def test_sigterm_sets_the_crawl_stop_and_no_request_is_admitted_after_it(monkeyp
     after_stop = []
 
     def handler(call):
-        after_stop.append(events[0].is_set())
+        after_stop.append(getattr(admission, "stopped", None))  # an attempt admitted before the stop is allowed
         if call.cites == "W1":
             assert w2_in.wait(GATE_TIMEOUT)
             signal.pthread_kill(main_thread, signal.SIGTERM)  # the cancel endpoint's SIGTERM
@@ -799,7 +813,7 @@ def test_sigterm_sets_the_crawl_stop_and_no_request_is_admitted_after_it(monkeyp
         signal.signal(signal.SIGTERM, previous if callable(previous) or previous in (signal.SIG_DFL, signal.SIG_IGN) else signal.SIG_DFL)
 
     assert finished == [("cancelled", True)]  # the handler set the crawl's stop before anything else
-    assert after_stop and not any(after_stop)  # no HTTP admission after the stop
+    assert after_stop and all(value is False for value in after_stop)  # no HTTP admission after the stop
     assert not any(c.query.get("page") == "2" for c in recorder.calls)  # no second page
     assert [c.cites for c in recorder.calls].count("W2") == 1  # no retry
     assert len(submitted) <= len(base) and len(recorder.calls) <= len(submitted)
@@ -819,3 +833,88 @@ def test_the_legacy_detail_wrapper_returns_no_publication_date(monkeypatch):
     monkeypatch.setattr(OpenAlexScraper, "openalex_request_json", fake_request)
     rows = OpenAlexScraper.fetch_referenced_work_details(["W1"], None)
     assert len(rows) == 1 and "publication_date" not in rows[0] and rows[0]["cited_by_count"] == 0
+
+
+# --- fix round 2 ---------------------------------------------------------------------------------
+
+def test_sigterm_while_the_main_thread_holds_the_crawl_stop_lock_does_not_hang(monkeypatch, tmp_path, capsys):
+    """The handler takes no lock. Here SIGTERM arrives while the main thread is inside the crawl
+    event's own ``set()``, holding its internal lock: a handler that set that event (as a
+    lock-guarded registry of events would) deadlocks; the lock-free flag does not."""
+    import faulthandler
+
+    recorder = _Recorder(handler=lambda call: _quota_429() if call.cites == "W1" else None)
+    mod = _setup(monkeypatch, recorder)
+    monkeypatch.setattr(mod, "get_global_rate_limiter", lambda: _Limiter())
+    fired = []
+
+    class LockHeldOnSet(mod._CrawlStopEvent):
+        def set(self):
+            if threading.current_thread() is threading.main_thread() and not fired:
+                fired.append(True)
+                with self._cond:  # the lock Event.set holds
+                    signal.raise_signal(signal.SIGTERM)  # the handler runs right here
+            super().set()
+
+    _capture_event(monkeypatch, mod, LockHeldOnSet)
+    base = [_work("W1"), _work("W2")]
+
+    def fake_search(**kwargs):
+        kwargs["on_page"](base, {"count": len(base)})
+        return base
+
+    monkeypatch.setattr(mod, "search_openalex", fake_search)
+    monkeypatch.setattr(sys, "argv", [
+        "x", "--db-path", str(tmp_path / "t.db"), "--query", "q", "--corpus-id", "1",
+        "--include-upstream", "--no-include-downstream", "--related-depth-upstream", "1",
+    ])
+    previous = signal.getsignal(signal.SIGTERM)
+    faulthandler.dump_traceback_later(60, exit=True, file=sys.__stderr__)  # a hang fails the run loudly instead of blocking it
+    try:
+        with pytest.raises(SystemExit) as excinfo:
+            mod.main()
+        assert excinfo.value.code == 0
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+        signal.signal(signal.SIGTERM, previous if callable(previous) or previous in (signal.SIG_DFL, signal.SIG_IGN) else signal.SIG_DFL)
+
+    assert fired == [True] and mod._TERMINATING.is_set()
+    run_id = [json.loads(l) for l in capsys.readouterr().out.strip().splitlines() if l.startswith("{")][0]["runId"]
+    from dl_lit.db_manager import DatabaseManager
+
+    db = DatabaseManager(db_path=tmp_path / "t.db")
+    status = db.conn.execute("SELECT status FROM search_runs WHERE id = ?", (run_id,)).fetchone()[0]
+    db.close_connection()
+    assert status == "cancelled"
+
+
+def test_a_terminating_process_stops_every_crawl_check(monkeypatch):
+    mod = _load(monkeypatch)
+    stop = mod._new_stop_event()
+    assert not stop.is_set() and stop.wait(0) is False
+    mod._TERMINATING.set()
+    assert stop.is_set() and stop.wait(3600) is True  # returns at once: no wait starts
+    limiter = utils.ServiceRateLimiter({"default": {"limit": 1000, "window": 1}, "openalex": {"limit": 1000, "window": 1}})
+    limiter.impose_block("openalex", 3600)
+    assert limiter.wait_if_needed("openalex", stop_event=stop) is False
+
+
+def test_a_two_page_citing_fetch_keeps_the_callers_api_key(monkeypatch):
+    monkeypatch.setenv("OPENALEX_API_KEY", "env-key")
+    recorder = _Recorder()
+
+    def handler(call):
+        if call.query.get("page") == "2":
+            return _Resp(200, {"results": [_citing_row("W3")], "meta": {}})
+        return _Resp(200, {"results": [_citing_row("W2")],
+                           "meta": {"next_page": "https://api.openalex.org/works?filter=cites:W1&page=2"}})
+
+    recorder.handler = handler
+    rows = OpenAlexScraper.fetch_citing_work_ids(
+        "https://api.openalex.org/works?filter=cites:W1", _Limiter(), mailto="m@example.org",
+        session=recorder, api_key="caller-key",
+    )
+    assert [r["openalex_id"] for r in rows] == ["W2", "W3"]
+    assert len(recorder.calls) == 2
+    assert [c.query["api_key"] for c in recorder.calls] == ["caller-key", "caller-key"]
+    assert [c.query["mailto"] for c in recorder.calls] == ["m@example.org", "m@example.org"]
