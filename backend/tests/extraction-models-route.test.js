@@ -33,9 +33,12 @@ if (script === 'pdf_page_count.py') {
 } else if (script === 'get_bib_pages.py') {
   const code = Number(env.FAKE_GET_BIB_EXIT ?? '1')
   if (code === 0) {
+    // get_bib_pages.py's rule: an --output-dir that already ends in the PDF
+    // stem is written into directly, else <output-dir>/<stem>.
     const input = argAfter('--input-pdf')
     const base = path.basename(input, path.extname(input))
-    const dir = path.join(argAfter('--output-dir'), base)
+    const out = path.resolve(argAfter('--output-dir'))
+    const dir = path.basename(out) === base ? out : path.join(out, base)
     fs.mkdirSync(dir, { recursive: true })
     fs.writeFileSync(path.join(dir, 'page_1.pdf'), '%PDF-1.4\\n%%EOF\\n')
   }

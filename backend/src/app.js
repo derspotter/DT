@@ -4650,13 +4650,33 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
     // Each corpus extracts into its own page directory, and every artifact
     // path is checked before anything is read or enqueued (BE-60, spec D7).
     // The task below uses these checked paths and never rebuilds them.
+    // get_bib_pages.py gets pagesDir itself: an --output-dir whose last
+    // component equals the PDF's stem is written into directly, so producer
+    // and route agree even for a stem equal to the corpus id.
     const outputDir = path.join(BIB_OUTPUT_DIR, 'corpora', corpusTag);
     const pagesDir = path.join(outputDir, baseName);
+    // The legacy shared directory BIB_OUTPUT_DIR/<baseName> (reused when the
+    // upload is gone) is validated here too, before any existence probe: a
+    // missing one is simply no candidate, an existing one must pass the check.
+    // As a real directory directly under the root, only the name 'corpora'
+    // could reach another corpus's pages; that name is never legacy.
+    const legacyDir = baseName === 'corpora' ? null : path.join(BIB_OUTPUT_DIR, baseName);
+    let legacyPresent = false;
+    if (legacyDir) {
+      try {
+        fs.lstatSync(legacyDir);
+        legacyPresent = true;
+      } catch (error) {
+        if (error?.code !== 'ENOENT') legacyPresent = null;
+      }
+    }
     if (
       !ensureCorporaDir() ||
       path.dirname(pagesDir) !== outputDir ||
       !checkArtifactPath(BIB_OUTPUT_DIR, outputDir) ||
-      !checkArtifactPath(BIB_OUTPUT_DIR, pagesDir)
+      !checkArtifactPath(BIB_OUTPUT_DIR, pagesDir) ||
+      legacyPresent === null ||
+      (legacyPresent && !checkArtifactPath(BIB_OUTPUT_DIR, legacyDir))
     ) {
       console.error(`[/api/extract-bibliography] Artifact path refused: ${pagesDir}`);
       return res.status(404).json({ error: EXTRACTION_UPLOAD_MISSING });
@@ -4668,16 +4688,10 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
 
     const inputExists = fs.existsSync(inputPdfPath);
     // With the upload gone, reuse extracted pages: the corpus's own first,
-    // else the legacy shared BIB_OUTPUT_DIR/<baseName> (a real directory
-    // directly under the root, so only the name 'corpora' could reach another
-    // corpus's pages). Another corpus's directory is never reused.
+    // else the legacy directory. Another corpus's directory is never reused.
     let reuseDir = null;
     if (!inputExists) {
-      const legacyDir = path.join(BIB_OUTPUT_DIR, baseName);
-      const candidates = [pagesDir];
-      if (baseName !== 'corpora' && path.dirname(legacyDir) === BIB_OUTPUT_DIR && checkArtifactPath(BIB_OUTPUT_DIR, legacyDir)) {
-        candidates.push(legacyDir);
-      }
+      const candidates = legacyPresent ? [pagesDir, legacyDir] : [pagesDir];
       reuseDir = candidates.find(
         (dir) => fs.existsSync(dir) && fs.readdirSync(dir).some((file) => file.toLowerCase().endsWith('.pdf'))
       ) || null;
@@ -4823,7 +4837,9 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
           // References this run produced are counted for its own corpus only,
           // so rows another corpus's run wrote never count as this run's
           // yield (BE-60). Every success path compares a count taken before
-          // its scraper call with one taken after.
+          // its scraper call with one taken after. A count that fails is
+          // null, never zero: the run then cannot claim any yield and ends
+          // failed with reason=count_error.
           const countIngestEntries = () => {
             try {
               if (!tableExists(authDb, 'ingest_entries')) return 0;
@@ -4832,11 +4848,20 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
                   .prepare('SELECT COUNT(*) AS c FROM ingest_entries WHERE ingest_source = ? AND corpus_id IS ?')
                   .get(baseName, corpusId ? Number(corpusId) : null)?.c || 0
               );
-            } catch {
-              return 0;
+            } catch (error) {
+              console.error(`[/api/extract-bibliography] Counting ingest entries failed for ${filename}:`, error);
+              return null;
             }
           };
+          // Rows added since `before`, or null when either count failed.
+          const producedSince = (before) => {
+            if (before === null) return null;
+            const after = countIngestEntries();
+            return after === null ? null : after - before;
+          };
 
+          // True once it has sent the terminal signal (success, or failed on a
+          // count error); false leaves the failure signal to the caller.
           const runInlineFallback = async (reason) => {
             if (!inputExists) {
               console.error(`[/api/extract-bibliography] Cannot run inline fallback: input PDF missing (${inputPdfPath}).`);
@@ -4851,6 +4876,10 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
               `[/api/extract-bibliography][corpus=${corpusTag}] Triggering inline citation fallback (${why}, chunk_pages=${chunkPages || 0}).`
             );
             const beforeCount = countIngestEntries();
+            if (beforeCount === null) {
+              sendExtractionSignal({ status: 'failed', mode: 'inline', reason: 'count_error' });
+              return true;
+            }
             const ok = await runApiScraper({
               inputPdf: inputPdfPath,
               extractMode: 'inline',
@@ -4860,7 +4889,12 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
               label: 'APIscraper inline fallback',
             });
             if (!ok) return false;
-            if (countIngestEntries() - beforeCount <= 0) {
+            const produced = producedSince(beforeCount);
+            if (produced === null) {
+              sendExtractionSignal({ status: 'failed', mode: 'inline', reason: 'count_error' });
+              return true;
+            }
+            if (produced <= 0) {
               send(`[/api/extract-bibliography][corpus=${corpusTag}] Inline fallback produced 0 references.`);
               return false;
             }
@@ -4874,7 +4908,9 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
             send(`[/api/extract-bibliography][corpus=${corpusTag}] Upload missing; reusing extracted pages in ${reuseDir}`);
             try {
               const sourceMetadataPath = path.join(reuseDir, 'source_metadata.json');
-              if (isRegularFile(sourceMetadataPath)) {
+              if (!isRegularFile(sourceMetadataPath)) {
+                send(`[/api/extract-bibliography][corpus=${corpusTag}] Source metadata sidecar not found after section extraction.`);
+              } else {
                 const parsed = JSON.parse(fs.readFileSync(sourceMetadataPath, 'utf8'));
                 const sourceMetadata = normalizeIngestSourceMetadata(parsed?.source_metadata);
                 if (sourceMetadata) {
@@ -4894,16 +4930,25 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
               send(`[/api/extract-bibliography][corpus=${corpusTag}] Source metadata sidecar could not be loaded from reused pages.`);
             }
             const beforeCount = countIngestEntries();
+            if (beforeCount === null) {
+              sendExtractionSignal({ status: 'failed', mode: 'page_reuse', reason: 'count_error' });
+              await cleanupSharedUpload();
+              finishTask();
+              return;
+            }
             runApiScraper({
               inputDir: reuseDir,
               extractMode: 'page',
               label: 'APIscraper (reused pages)',
             })
               .then((ok) => {
-                if (!ok) {
-                  sendExtractionSignal({ status: 'failed', mode: 'page_reuse' });
-                } else if (countIngestEntries() - beforeCount <= 0) {
+                const produced = producedSince(beforeCount);
+                if (produced === null) {
+                  sendExtractionSignal({ status: 'failed', mode: 'page_reuse', reason: 'count_error' });
+                } else if (produced <= 0) {
                   sendExtractionSignal({ status: 'failed', mode: 'page_reuse', reason: 'zero_yield' });
+                } else if (!ok) {
+                  sendExtractionSignal({ status: 'failed', mode: 'page_reuse' });
                 } else {
                   sendExtractionSignal({ status: 'success', mode: 'page_reuse' });
                 }
@@ -4922,7 +4967,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
           // 3. Run get_bib_pages.py in background
           const getPagesArgs = [
             '--input-pdf', inputPdfPath,
-            '--output-dir', outputDir
+            '--output-dir', pagesDir
           ];
           if (sharedUploadedFileName) {
             getPagesArgs.push('--uploaded-file-name', sharedUploadedFileName);
@@ -5008,6 +5053,10 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
                 // stronger model instead of silently reporting success. Cheap by
                 // default; escalate only when the cheap model returns nothing.
                 const beforeCount = countIngestEntries();
+                if (beforeCount === null) {
+                  sendExtractionSignal({ status: 'failed', mode: 'page', reason: 'count_error' });
+                  return;
+                }
                 const runPageMode = async (pageLabel, extractModelOverride = null) => {
                   await runApiScraper({
                     inputDir: jsonSubDir,
@@ -5015,7 +5064,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
                     extractModelOverride,
                     label: pageLabel,
                   });
-                  return countIngestEntries() - beforeCount;
+                  return producedSince(beforeCount);
                 };
                 // Inline mode re-reads the whole PDF with a citation-extraction
                 // prompt. Switching MODE (not just bumping the model on the same
@@ -5033,7 +5082,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
                     label: inlineLabel,
                     model: inlineModel,
                   });
-                  return countIngestEntries() - beforeCount;
+                  return producedSince(beforeCount);
                 };
 
                 // 1) cheap default page model (RAG_FEEDER_API_EXTRACT_MODEL)
@@ -5042,7 +5091,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
 
                 // 2) cheap INLINE on a 0-yield — the mode switch recovers flaky
                 //    page-mode misses without paying for the pro model.
-                if (produced <= 0) {
+                if (produced !== null && produced <= 0) {
                   const cheapInline = inlineModels.cheap;
                   send(`[/api/extract-bibliography][corpus=${corpusTag}] Page mode produced 0 references; retrying with cheap inline (${cheapInline}).`);
                   produced = await runInlineMode('APIscraper inline', cheapInline);
@@ -5050,13 +5099,17 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
                 }
 
                 // 3) last resort: inline with the pro model (RAG_FEEDER_API_INLINE_MODEL)
-                if (produced <= 0) {
+                if (produced !== null && produced <= 0) {
                   const proInline = inlineModels.pro;
                   send(`[/api/extract-bibliography][corpus=${corpusTag}] Still 0 references; final fallback to inline (${proInline}).`);
                   produced = await runInlineMode('APIscraper inline', proInline);
                   producedMode = 'inline';
                 }
 
+                if (produced === null) {
+                  sendExtractionSignal({ status: 'failed', mode: producedMode, reason: 'count_error' });
+                  return;
+                }
                 if (produced <= 0) {
                   sendExtractionSignal({ status: 'failed', mode: producedMode, reason: 'zero_after_escalation' });
                   return;

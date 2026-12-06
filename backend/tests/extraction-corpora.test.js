@@ -14,6 +14,19 @@ import { jest } from '@jest/globals'
 
 const require = createRequire(import.meta.url)
 
+// Every child the app launches, recorded at spawn time (script basename), so
+// a "no child" assertion right after a 404 observes the launch itself.
+const spawned = []
+const realChildProcess = require('child_process')
+jest.unstable_mockModule('child_process', () => ({
+  ...realChildProcess,
+  default: realChildProcess,
+  spawn: (command, args, options) => {
+    spawned.push(path.basename(String(args?.[0] || '')))
+    return realChildProcess.spawn(command, args, options)
+  },
+}))
+
 const FAKE_PYTHON = `#!/usr/bin/env node
 const fs = require('node:fs')
 const path = require('node:path')
@@ -34,14 +47,17 @@ if (script === 'pdf_page_count.py') {
 } else if (script === 'get_bib_pages.py') {
   const code = Number(env.FAKE_GET_BIB_EXIT ?? '0')
   if (code === 0) {
+    // get_bib_pages.py's rule: an --output-dir that already ends in the PDF
+    // stem is written into directly, else <output-dir>/<stem>.
     const input = argAfter('--input-pdf')
     const base = path.basename(input, path.extname(input))
-    const dir = path.join(argAfter('--output-dir'), base)
+    const out = path.resolve(argAfter('--output-dir'))
+    const dir = path.basename(out) === base ? out : path.join(out, base)
     fs.mkdirSync(dir, { recursive: true })
     fs.writeFileSync(path.join(dir, 'page_1.pdf'), '%PDF-1.4\\n%%EOF\\n')
     const sidecar = path.join(dir, 'source_metadata.json')
     if (env.FAKE_SIDECAR_LINK) fs.symlinkSync(env.FAKE_SIDECAR_LINK, sidecar)
-    else fs.writeFileSync(sidecar, JSON.stringify({ source_metadata: { title: 'Fresh title ' + argAfter('--output-dir') } }))
+    else fs.writeFileSync(sidecar, JSON.stringify({ source_metadata: { title: 'Fresh title ' + dir } }))
   }
   process.exit(code)
 } else if (script === 'APIscraper_v2.py') {
@@ -56,6 +72,7 @@ if (script === 'pdf_page_count.py') {
     db.close()
   }
   console.log('fake APIscraper done')
+  process.exit(Number(env.FAKE_SCRAPER_EXIT ?? '0'))
 }
 process.exit(0)
 `
@@ -110,9 +127,9 @@ describe('/api/extract-bibliography per-corpus artifacts (BE-60)', () => {
 
   let counter = 0
   // A staged upload owned by `owner`; the file is written unless `onDisk` is false.
-  const stage = ({ onDisk = true } = {}) => {
+  const stage = ({ onDisk = true, name = null } = {}) => {
     counter += 1
-    const filename = `00000000-0000-4000-8000-${String(counter).padStart(12, '0')}-paper.pdf`
+    const filename = name || `00000000-0000-4000-8000-${String(counter).padStart(12, '0')}-paper.pdf`
     if (onDisk) fs.writeFileSync(path.join(uploadsDir, filename), PDF)
     withDb((db) => db.prepare('INSERT INTO staged_uploads (filename, user_id) VALUES (?, ?)').run(filename, ids.owner))
     return { filename, baseName: path.basename(filename, '.pdf') }
@@ -164,6 +181,7 @@ describe('/api/extract-bibliography per-corpus artifacts (BE-60)', () => {
     setEnv('FAKE_GET_BIB_EXIT', '0')
     setEnv('FAKE_ROW_CORPUS', 'own')
     setEnv('FAKE_SIDECAR_LINK', undefined)
+    setEnv('FAKE_SCRAPER_EXIT', undefined)
     setEnv('RAG_FEEDER_JWT_SECRET', 'corpora-secret')
     setEnv('RAG_ADMIN_USER', 'corpora-admin')
     setEnv('RAG_ADMIN_PASSWORD', 'corpora-admin-password')
@@ -214,6 +232,8 @@ describe('/api/extract-bibliography per-corpus artifacts (BE-60)', () => {
     process.env.FAKE_GET_BIB_EXIT = '0'
     process.env.FAKE_ROW_CORPUS = 'own'
     delete process.env.FAKE_SIDECAR_LINK
+    delete process.env.FAKE_SCRAPER_EXIT
+    spawned.length = 0
   })
 
   test('a fresh root: the first extraction creates corpora/ as a real directory', async () => {
@@ -223,7 +243,7 @@ describe('/api/extract-bibliography per-corpus artifacts (BE-60)', () => {
     expect((await extract(filename, ids.one)).status).toBe('success')
     const stat = fs.lstatSync(path.join(bibDir, 'corpora'))
     expect(stat.isDirectory() && !stat.isSymbolicLink()).toBe(true)
-    expect(runsOf('get_bib_pages.py').map((e) => argAfter(e, '--output-dir'))).toEqual([path.join(bibDir, 'corpora', String(ids.one))])
+    expect(runsOf('get_bib_pages.py').map((e) => argAfter(e, '--output-dir'))).toEqual([path.join(bibDir, 'corpora', String(ids.one), path.basename(filename, '.pdf'))])
   }, 15_000)
 
   test('two corpora extracting one upload use their own page directories and sidecars', async () => {
@@ -231,11 +251,14 @@ describe('/api/extract-bibliography per-corpus artifacts (BE-60)', () => {
     expect((await extract(filename, ids.one)).status).toBe('success')
     expect((await extract(filename, ids.two)).status).toBe('success')
     const outputs = runsOf('get_bib_pages.py').map((e) => argAfter(e, '--output-dir'))
-    expect(outputs).toEqual([path.join(bibDir, 'corpora', String(ids.one)), path.join(bibDir, 'corpora', String(ids.two))])
+    expect(outputs).toEqual([
+      path.join(bibDir, 'corpora', String(ids.one), baseName),
+      path.join(bibDir, 'corpora', String(ids.two), baseName),
+    ])
     const inputs = runsOf('APIscraper_v2.py').map((e) => [argAfter(e, '--corpus-id'), argAfter(e, '--input-dir')])
     expect(inputs).toEqual([
-      [String(ids.one), path.join(outputs[0], baseName)],
-      [String(ids.two), path.join(outputs[1], baseName)],
+      [String(ids.one), outputs[0]],
+      [String(ids.two), outputs[1]],
     ])
     expect(metadataTitle(ids.one, baseName)).toBe(`Fresh title ${outputs[0]}`)
     expect(metadataTitle(ids.two, baseName)).toBe(`Fresh title ${outputs[1]}`)
@@ -288,7 +311,7 @@ describe('/api/extract-bibliography per-corpus artifacts (BE-60)', () => {
     writePages(own)
     const refused = await post(filename, ids.two)
     expect([refused.status, refused.body]).toEqual([404, { error: EXTRACT_MISSING }])
-    expect(readLog()).toEqual([])
+    expect(spawned).toEqual([])
     expect((await extract(filename, ids.one)).status).toBe('success')
     expect(runsOf('APIscraper_v2.py').map((e) => argAfter(e, '--input-dir'))).toEqual([own])
   }, 15_000)
@@ -304,8 +327,7 @@ describe('/api/extract-bibliography per-corpus artifacts (BE-60)', () => {
     try {
       const res = await post(filename, ids.two)
       expect([res.status, res.body]).toEqual([404, { error: EXTRACT_MISSING }])
-      await new Promise((resolve) => setTimeout(resolve, 100))
-      expect(readLog()).toEqual([])
+      expect(spawned).toEqual([])
       expect(events).toEqual([])
     } finally {
       fs.unlinkSync(link)
@@ -322,8 +344,7 @@ describe('/api/extract-bibliography per-corpus artifacts (BE-60)', () => {
     try {
       const res = await post(filename, ids.two)
       expect([res.status, res.body]).toEqual([404, { error: EXTRACT_MISSING }])
-      await new Promise((resolve) => setTimeout(resolve, 100))
-      expect(readLog()).toEqual([])
+      expect(spawned).toEqual([])
       expect(fs.readdirSync(target)).toEqual([])
     } finally {
       fs.unlinkSync(corpora)
@@ -344,8 +365,10 @@ describe('/api/extract-bibliography per-corpus artifacts (BE-60)', () => {
     const legacy = path.join(bibDir, reused.baseName)
     writePages(legacy)
     fs.symlinkSync(planted, path.join(legacy, 'source_metadata.json'))
+    sent.length = 0
     expect((await extract(reused.filename, ids.two)).status).toBe('success')
     expect(metadataTitle(ids.two, reused.baseName)).toBe(null)
+    expect(sent).toContain(`[/api/extract-bibliography][corpus=${ids.two}] Source metadata sidecar not found after section extraction.`)
 
     // Control: a regular sidecar in reused pages is read.
     const control = stage({ onDisk: false })
@@ -374,6 +397,75 @@ describe('/api/extract-bibliography per-corpus artifacts (BE-60)', () => {
       for (const spy of spies) spy.mockRestore()
     }
     expect(touched).toEqual([])
-    expect(readLog()).toEqual([])
+    expect(spawned).toEqual([])
   }, 15_000)
+
+  test('a stem equal to the corpus id: producer and route use the same page directory', async () => {
+    const { filename, baseName } = stage({ name: `${ids.two}.pdf` })
+    expect(baseName).toBe(String(ids.two))
+    expect((await extract(filename, ids.two)).status).toBe('success')
+    const pages = path.join(bibDir, 'corpora', String(ids.two), baseName)
+    expect(runsOf('get_bib_pages.py').map((e) => argAfter(e, '--output-dir'))).toEqual([pages])
+    expect(runsOf('APIscraper_v2.py').map((e) => [argAfter(e, '--extract-mode'), argAfter(e, '--input-dir')])).toEqual([['page', pages]])
+    expect(fs.existsSync(path.join(pages, 'page_1.pdf'))).toBe(true)
+    expect(metadataTitle(ids.two, baseName)).toBe(`Fresh title ${pages}`)
+
+    // The pages of that run are reused once the upload is gone.
+    fs.rmSync(path.join(uploadsDir, filename))
+    fs.writeFileSync(logPath, '')
+    events.length = 0
+    expect((await extract(filename, ids.two)).status).toBe('success')
+    expect(runsOf('APIscraper_v2.py').map((e) => argAfter(e, '--input-dir'))).toEqual([pages])
+  }, 15_000)
+
+  test('upload gone, own pages valid, a symlinked legacy path: 404 before any child', async () => {
+    const { filename, baseName } = stage({ onDisk: false })
+    writePages(path.join(bibDir, 'corpora', String(ids.two), baseName))
+    const target = path.join(outsideDir, 'legacy-link')
+    writePages(target)
+    const legacy = path.join(bibDir, baseName)
+    fs.symlinkSync(target, legacy)
+    try {
+      const res = await post(filename, ids.two)
+      expect([res.status, res.body]).toEqual([404, { error: EXTRACT_MISSING }])
+      expect(spawned).toEqual([])
+      expect(events).toEqual([])
+    } finally {
+      fs.unlinkSync(legacy)
+    }
+  }, 15_000)
+
+  test('a failed reuse child with no rows ends reason=zero_yield', async () => {
+    const { filename, baseName } = stage({ onDisk: false })
+    writePages(path.join(bibDir, baseName))
+    process.env.FAKE_ROW_CORPUS = ''
+    process.env.FAKE_SCRAPER_EXIT = '1'
+    const done = await extract(filename, ids.two)
+    expect([done.status, done.mode, done.reason]).toEqual(['failed', 'page_reuse', 'zero_yield'])
+  }, 15_000)
+
+  test('a failing count never reads as yield: every branch ends failed with reason=count_error', async () => {
+    // A table without corpus_id makes the scoped count throw.
+    withDb((db) => db.exec('ALTER TABLE ingest_entries RENAME TO ingest_entries_saved; CREATE TABLE ingest_entries (id INTEGER PRIMARY KEY, ingest_source TEXT)'))
+    try {
+      const fresh = stage()
+      const freshDone = await extract(fresh.filename, ids.two)
+      expect([freshDone.status, freshDone.reason]).toEqual(['failed', 'count_error'])
+
+      process.env.FAKE_GET_BIB_EXIT = '1'
+      const inline = stage()
+      const inlineDone = await extract(inline.filename, ids.two)
+      expect([inlineDone.status, inlineDone.mode, inlineDone.reason]).toEqual(['failed', 'inline', 'count_error'])
+
+      const reused = stage({ onDisk: false })
+      writePages(path.join(bibDir, reused.baseName))
+      const reusedDone = await extract(reused.filename, ids.two)
+      expect([reusedDone.status, reusedDone.mode, reusedDone.reason]).toEqual(['failed', 'page_reuse', 'count_error'])
+
+      // No scraper ran: without a baseline nothing can be scored.
+      expect(spawned.filter((script) => script === 'APIscraper_v2.py')).toEqual([])
+    } finally {
+      withDb((db) => db.exec('DROP TABLE ingest_entries; ALTER TABLE ingest_entries_saved RENAME TO ingest_entries'))
+    }
+  }, 20_000)
 })
