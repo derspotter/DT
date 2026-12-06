@@ -1211,27 +1211,35 @@ class PipelineDaemon:
                 "failure_detail": detail,
             }
 
+        fetched = None
         try:
-            download_result, checksum, _trace = download_ref(
-                self.enhancer, ref, self.download_dir, part_suffix=f".part-{secrets.token_hex(4)}"
-            )
-        except Exception as exc:
-            return failure("enhancer_exception", str(exc))
+            try:
+                download_result, checksum, _trace = download_ref(
+                    self.enhancer, ref, self.download_dir, part_suffix=f".part-{secrets.token_hex(4)}"
+                )
+            except Exception as exc:
+                return failure("enhancer_exception", str(exc))
 
-        if download_result is None:
-            return failure(ref.get("download_failure_category"), ref.get("download_failure_detail"))
+            if download_result is None:
+                return failure(ref.get("download_failure_category"), ref.get("download_failure_detail"))
 
-        fp = str(download_result["downloaded_file"])
-        if not is_staged_path(fp):
-            # A staged request must come back staged: anything else bypasses the exclusive publish.
-            log(f"Work {pending_work_id}: the raw downloader returned an unstaged file ({fp}); not recorded.")
-            return failure("unstaged_download", f"unstaged file {fp}")
-        return {
-            "pending_work_id": pending_work_id,
-            "download_result": download_result,
-            "checksum": checksum,
-            "downloaded_file": fp,
-        }
+            fp = str(download_result["downloaded_file"])
+            if not is_staged_path(fp):
+                # A staged request must come back staged: anything else bypasses the exclusive publish.
+                log(f"Work {pending_work_id}: the raw downloader returned an unstaged file ({fp}); not recorded.")
+                return failure("unstaged_download", f"unstaged file {fp}")
+            fetched = {
+                "pending_work_id": pending_work_id,
+                "download_result": download_result,
+                "checksum": checksum,
+                "downloaded_file": fp,
+            }
+            return fetched
+        finally:
+            if fetched is None:
+                # Every other outcome: the enhancer records a staged path in the ref before it
+                # finishes, so a later failure (an exception included) must not leave it behind.
+                self._discard_fetched(ref)
 
     @staticmethod
     def _discard_fetched(fetched) -> None:
@@ -1387,30 +1395,43 @@ class PipelineDaemon:
                     self._enrich_then_fetch, entry, fetch_refs, fetch_cites, max_cites, rel_down, rel_up, max_rel
                 )] = entry
 
-            # The first in_flight items start without a yield check, as the first wave did.
-            while unstarted and len(futures) < in_flight:
-                submit_next()
+            def refill():
+                nonlocal latched
+                while unstarted and len(futures) < in_flight:
+                    if self._items_latched:
+                        latched = True  # a watchdog won: nothing more is submitted
+                        return
+                    submit_next()
+
             try:
+                # The first in_flight items start without a yield check, as the first wave did.
+                refill()
                 while futures:
                     done, _ = wait(futures, return_when=FIRST_COMPLETED)
                     for future in done:
                         entry = futures.pop(future)
                         pending_work_id = int(entry["id"])
-                        if latched or self._items_latched:
-                            # A watchdog won: leave the batch. No further result is written; the
-                            # rows keep their claims for start-up recovery, and the exit follows.
+                        never_started = False
+                        enriched, enrich_meta, enrich_error, fetched = None, None, None, None
+                        if not latched:
+                            try:
+                                enriched, enrich_meta, enrich_error, fetched = future.result()
+                            except ItemsLatched:
+                                never_started = True  # its claim stays for start-up recovery
+                            except Exception as exc:
+                                enriched, enrich_meta, enrich_error = None, {"status": "api_error"}, str(exc)
+                        # Checked immediately before the record: once a watchdog won, nothing is
+                        # written; the rows keep their claims for start-up recovery, and the exit
+                        # follows. (Raw publication's in-transaction claim check is the last guard.)
+                        if latched or never_started or self._items_latched:
                             latched = True
-                            self._discard_future_fetch(future)
+                            if fetched is not None:
+                                self._discard_fetched(fetched)
+                            else:
+                                self._discard_future_fetch(future)
                             continue
                         processed += 1
-                        try:
-                            enriched, enrich_meta, enrich_error, fetched = future.result()
-                        except ItemsLatched:
-                            latched = True  # never started: its claim stays for start-up recovery
-                            continue
-                        except Exception as exc:
-                            enriched, enrich_meta, enrich_error, fetched = None, {"status": "api_error"}, str(exc), None
-                        if enrich_error:
+                        if enrich_error is not None:
                             errors.append(enrich_error)
 
                         if not enriched:
@@ -1501,8 +1522,7 @@ class PipelineDaemon:
                         elif corpus_id is None and self._has_pending_interactive_jobs():
                             deferred_reason = "interactive_backlog"
                     if deferred_reason is None:
-                        while unstarted and len(futures) < in_flight:
-                            submit_next()
+                        refill()  # re-checks the latch before each submit, after the yield query
             finally:
                 # Only after an error escaped the loop: the in-flight fetches' staged files go too.
                 for future in list(futures):

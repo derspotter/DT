@@ -7,6 +7,8 @@ regression fails instead of hanging, and every assertion is on order, counts or 
 import sqlite3
 import threading
 
+import pytest
+
 from tests.test_download_path import _insert_work
 from tests.test_worker_recovery import _daemon
 
@@ -221,8 +223,14 @@ def test_the_yield_query_runs_before_the_refill_and_the_rest_are_released_unstar
     mod, daemon, ids = _setup(monkeypatch, tmp_path, 4)
     first, second, third, fourth = ids
     order = []
-    download_pending = [False]
     yield_asked = threading.Event()
+    # Jobs the predicate must not count: no corpus, not pending, not a download.
+    daemon.db.conn.executemany(
+        "INSERT INTO pipeline_jobs (corpus_id, job_type, status) VALUES (?, ?, ?)",
+        [(None, "download", "pending"), (5, "download", "running"), (5, "enrich", "pending")],
+    )
+    daemon.db.conn.commit()
+    real_query = type(daemon)._has_pending_corpus_download_jobs
     second_saw = []
     real_fail = daemon.db.mark_metadata_failed
 
@@ -230,13 +238,14 @@ def test_the_yield_query_runs_before_the_refill_and_the_rest_are_released_unstar
         out = real_fail(work_id, *args, **kwargs)
         order.append(("recorded", work_id))
         if work_id == first:
-            download_pending[0] = True  # a download job arrives after the first item completes
+            daemon.enqueue_job(5, "download", {})  # a corpus download job arrives after the first completes
         return out
 
     def pending_downloads():
-        order.append(("yield_query",))
+        answer = real_query(daemon)  # the real query against the temp DB
+        order.append(("yield_query", answer))
         yield_asked.set()
-        return download_pending[0]
+        return answer
 
     def enrich_single(entry, *args):
         wid = int(entry["id"])
@@ -253,11 +262,218 @@ def test_the_yield_query_runs_before_the_refill_and_the_rest_are_released_unstar
     result = daemon.do_enrich(None, 4, 2, {})
 
     assert second_saw == [True]  # the yield query ran before the second item completed
-    assert order.index(("yield_query",)) > order.index(("recorded", first))
+    assert order.index(("yield_query", True)) > order.index(("recorded", first))
     assert ("enrich", third) not in order and ("enrich", fourth) not in order
     assert sorted(w for kind, *rest in order if kind == "enrich" for w in rest) == [first, second]
-    assert order.count(("yield_query",)) == 1
+    assert [o for o in order if o[0] == "yield_query"] == [("yield_query", True)]
     assert result["deferred"] is True and result["deferred_reason"] == "pending_download"
     assert result["remaining_pending_work_ids"] == [third, fourth]
     for wid in (third, fourth):
         assert _row(tmp_path, wid)[:2] == ("pending", None)
+
+
+def test_the_decoy_jobs_alone_do_not_yield(tmp_path, monkeypatch):
+    mod, daemon, ids = _setup(monkeypatch, tmp_path, 3)
+    daemon.db.conn.executemany(
+        "INSERT INTO pipeline_jobs (corpus_id, job_type, status) VALUES (?, ?, ?)",
+        [(None, "download", "pending"), (5, "download", "running"), (5, "enrich", "pending")],
+    )
+    daemon.db.conn.commit()
+    monkeypatch.setattr(daemon, "_has_pending_corpus_download_jobs",
+                        lambda: type(daemon)._has_pending_corpus_download_jobs(daemon))
+    monkeypatch.setattr(daemon, "_enrich_single", lambda entry, *a: (int(entry["id"]), None, {"status": "no_match"}))
+    mod.patch("download_ref", _no_download)
+
+    result = daemon.do_enrich(None, 3, 2, {})
+
+    assert result["deferred"] is False and result["processed"] == 3
+
+
+# --- staged files and the watchdog latch (fix round 1) ---------------------------------------
+
+def test_a_fetch_that_raises_after_staging_leaves_no_file(tmp_path, monkeypatch):
+    mod, daemon, ids = _setup(monkeypatch, tmp_path, 1, in_flight="1")
+    (wid,) = ids
+    staged = []
+
+    def download(enhancer, ref, download_dir, *, part_suffix=None):
+        path = tmp_path / f"raw.pdf{part_suffix}"
+        path.write_bytes(b"%PDF")
+        staged.append(path)
+        ref["downloaded_file"] = str(path)  # as the enhancer records it before it finishes
+        raise RuntimeError("parser blew up")
+
+    monkeypatch.setattr(daemon, "_enrich_single", lambda entry, *a: (int(entry["id"]), None, {"status": "no_match"}))
+    mod.patch("download_ref", download)
+
+    result = daemon.do_enrich(None, 1, 2, {})
+
+    assert result["results"][0]["raw_download"]["failure_category"] == "enhancer_exception"
+    assert staged and not any(p.exists() for p in staged)
+    assert sorted(p.name for p in tmp_path.glob("*.pdf*")) == []
+
+
+def test_a_thread_start_failure_in_the_initial_fill_strands_no_accepted_pdf(tmp_path, monkeypatch):
+    mod, daemon, ids = _setup(monkeypatch, tmp_path, 2)
+    staged = []
+    real_executor = type(daemon).do_enrich.__globals__["ThreadPoolExecutor"]
+
+    class _SecondStartFails(real_executor):
+        submitted = 0
+
+        def submit(self, *args, **kwargs):
+            _SecondStartFails.submitted += 1
+            if _SecondStartFails.submitted == 2:
+                raise RuntimeError("can't start new thread")
+            return super().submit(*args, **kwargs)
+
+    def download(enhancer, ref, download_dir, *, part_suffix=None):
+        path = tmp_path / f"raw.pdf{part_suffix}"
+        path.write_bytes(b"%PDF")
+        staged.append(path)
+        return {"downloaded_file": str(path), "download_source": "mock"}, "abc", []
+
+    monkeypatch.setattr(daemon, "_enrich_single", lambda entry, *a: (int(entry["id"]), None, {"status": "no_match"}))
+    mod.patch("download_ref", download)
+    mod.patch("ThreadPoolExecutor", _SecondStartFails)
+
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        daemon.do_enrich(None, 2, 2, {})
+
+    assert len(staged) == 1 and not staged[0].exists()
+    assert sorted(p.name for p in tmp_path.glob("*.pdf*")) == []
+
+
+def test_a_latch_during_the_yield_query_submits_nothing_more(tmp_path, monkeypatch):
+    mod, daemon, ids = _setup(monkeypatch, tmp_path, 4)
+    submitted = []
+    real_executor = type(daemon).do_enrich.__globals__["ThreadPoolExecutor"]
+
+    class _Recording(real_executor):
+        def submit(self, fn, *args, **kwargs):
+            submitted.append(int(args[0]["id"]))
+            return super().submit(fn, *args, **kwargs)
+
+    def pending_downloads():
+        daemon._latch_running_items()  # the watchdog wins while the yield query runs
+        return False
+
+    mod.patch("ThreadPoolExecutor", _Recording)
+    monkeypatch.setattr(daemon, "_has_pending_corpus_download_jobs", pending_downloads)
+    monkeypatch.setattr(daemon, "_enrich_single", lambda entry, *a: (int(entry["id"]), None, {"status": "no_match"}))
+    mod.patch("download_ref", _no_download)
+
+    result = daemon.do_enrich(None, 4, 2, {})
+
+    assert submitted == ids[:2]  # the refill after the yield query re-checked the latch
+    assert result["deferred"] is False and result["remaining_pending_work_ids"] == []
+    for wid in ids[2:]:
+        assert _row(tmp_path, wid)[:2] == ("in_progress", daemon.worker_id)  # kept for start-up recovery
+
+
+class _LatchOnRead(tuple):
+    """A pool result whose unpacking on the main thread is where the watchdog wins."""
+
+    latch = None
+
+    def __iter__(self):
+        type(self).latch()
+        return super().__iter__()
+
+
+def test_a_latch_between_completion_and_record_writes_nothing(tmp_path, monkeypatch):
+    mod, daemon, ids = _setup(monkeypatch, tmp_path, 1, in_flight="1")
+    (wid,) = ids
+    staged = []
+    real_task = daemon._enrich_then_fetch
+    _LatchOnRead.latch = daemon._latch_running_items
+
+    def task(entry, *args):
+        return _LatchOnRead(real_task(entry, *args))
+
+    def download(enhancer, ref, download_dir, *, part_suffix=None):
+        path = tmp_path / f"raw.pdf{part_suffix}"
+        path.write_bytes(b"%PDF")
+        staged.append(path)
+        return {"downloaded_file": str(path), "download_source": "mock"}, "abc", []
+
+    monkeypatch.setattr(daemon, "_enrich_then_fetch", task)
+    monkeypatch.setattr(daemon, "_enrich_single", lambda entry, *a: (int(entry["id"]), None, {"status": "no_match"}))
+    mod.patch("download_ref", download)
+    before = _row(tmp_path, wid)
+
+    result = daemon.do_enrich(None, 1, 2, {})
+
+    assert result["results"] == [] and result["processed"] == 0
+    after = _row(tmp_path, wid)
+    assert after[:2] == ("in_progress", daemon.worker_id) and after[2] == before[2]
+    assert staged and not any(p.exists() for p in staged)
+
+
+def test_an_empty_enrichment_error_is_still_reported(tmp_path, monkeypatch):
+    mod, daemon, ids = _setup(monkeypatch, tmp_path, 1, in_flight="1")
+
+    def enrich_single(entry, *args):
+        raise RuntimeError()
+
+    monkeypatch.setattr(daemon, "_enrich_single", enrich_single)
+    mod.patch("download_ref", _no_download)
+
+    result = daemon.do_enrich(None, 1, 2, {})
+
+    assert result["errors"] == [""]
+
+
+# --- one eduVPN connect per expiry across parallel fallbacks (new_dl) --------------------------
+
+def test_parallel_vpn_checks_run_the_connect_command_once(monkeypatch):
+    from dl_lit import new_dl
+
+    enhancer = object.__new__(new_dl.BibliographyEnhancer)
+    enhancer.proxies = {"https": "http://proxy.invalid:1"}
+    enhancer.vpn_enforce_eduvpn = True
+    enhancer.vpn_status_cmd = "status"
+    enhancer.vpn_connect_cmd = "connect"
+    enhancer.vpn_status_timeout_seconds = 2
+    enhancer.vpn_connect_timeout_seconds = 5
+    enhancer.vpn_status_cache_ttl_seconds = 60
+    enhancer._vpn_status_cache_until = 0.0
+    enhancer._vpn_status_cache_value = False
+    enhancer._vpn_warned_missing_status_cmd = False
+
+    real_lock = new_dl._VPN_STATUS_LOCK
+    contended = threading.Event()
+
+    class _WatchedLock:
+        def __enter__(self):
+            if not real_lock.acquire(blocking=False):
+                contended.set()  # the second thread now waits for the held connect
+                real_lock.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            real_lock.release()
+            return False
+
+    monkeypatch.setattr(new_dl, "_VPN_STATUS_LOCK", _WatchedLock())
+    calls, connected, held_saw = [], [False], []
+
+    def run(command, timeout_seconds):
+        calls.append(command)
+        if command == "connect":
+            held_saw.append(contended.wait(WAIT_CAP))  # held until the other thread is waiting
+            connected[0] = True
+            return True, ""
+        return True, "Currently connected" if connected[0] else "Not connected"
+
+    monkeypatch.setattr(enhancer, "_run_shell_cmd", run)
+    answers = []
+    threads = [threading.Thread(target=lambda: answers.append(enhancer._is_eduvpn_connected())) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(WAIT_CAP * 2)
+
+    assert calls.count("connect") == 1
+    assert held_saw == [True]
+    assert answers == [True, True]
