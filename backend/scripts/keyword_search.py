@@ -432,6 +432,19 @@ def _new_stop_event():
     return threading.Event()
 
 
+# The stop events of the crawls running in this process; SIGTERM sets them before unwinding.
+_ACTIVE_STOP_EVENTS = set()
+_ACTIVE_STOP_LOCK = threading.Lock()
+
+
+def _stop_active_crawls():
+    """Set the stop event of every running crawl, so no worker starts another request."""
+    with _ACTIVE_STOP_LOCK:
+        events = list(_ACTIVE_STOP_EVENTS)
+    for event in events:
+        event.set()
+
+
 def _id_batches(ids):
     return [ids[start:start + _CRAWL_BATCH] for start in range(0, len(ids), _CRAWL_BATCH)]
 
@@ -453,6 +466,8 @@ def _run_crawl_requests(pool, tasks, stop_event):
             if task is None:
                 break
             key, fn = task
+            if stop_event.is_set():  # recheck right before the submission
+                break
             pending[pool.submit(fn)] = key
         if not pending:
             return outcomes
@@ -531,8 +546,9 @@ def _downstream_level(pool, parents, level, max_depth, max_related, related_sort
         return run
 
     def phase(ids, include_links, select=None):
-        tasks = [(index, details(batch, include_links, select)) for index, batch in enumerate(_id_batches(ids))]
-        return _run_crawl_requests(pool, tasks, stop_event)
+        batches = _id_batches(ids)
+        tasks = [(index, details(batch, include_links, select)) for index, batch in enumerate(batches)]
+        return batches, _run_crawl_requests(pool, tasks, stop_event)
 
     candidates = [_extract_referenced_work_ids(parent) for parent in parents]
     quota_error = None
@@ -547,7 +563,7 @@ def _downstream_level(pool, parents, level, max_depth, max_related, related_sort
         if norm
     ))
     if refresh_ids:
-        outcomes = phase(refresh_ids, True)
+        _, outcomes = phase(refresh_ids, True)
         refreshed = {}
         for row in _crawl_rows(outcomes):
             norm = _normalize_candidate_id(row.get('openalex_id'))
@@ -569,7 +585,7 @@ def _downstream_level(pool, parents, level, max_depth, max_related, related_sort
     metrics = {}
     rank_ids = list(dict.fromkeys(cid for ids, big in zip(candidates, oversized) if big for cid in ids))
     if rank_ids and quota_error is None:
-        outcomes = phase(rank_ids, False, _CRAWL_RANK_SELECT)
+        _, outcomes = phase(rank_ids, False, _CRAWL_RANK_SELECT)
         for row in _crawl_rows(outcomes):
             norm = _normalize_candidate_id(row.get('openalex_id'))
             if norm:
@@ -581,19 +597,27 @@ def _downstream_level(pool, parents, level, max_depth, max_related, related_sort
     ]
 
     # Detail: full rows only for the kept ids this crawl does not hold with the fields needed.
+    # Ids whose detail batch hit the quota, or was never sent because of it, are kept as bare ids
+    # (as _details_after_quota does); an ordinary failed batch leaves its ids unadded.
+    bare_ids = set()
     if quota_error is None:
         detail_ids = list(dict.fromkeys(
             cid for ids in kept for cid in ids
             if cid not in held or (links and not held[cid][1])
         ))
         if detail_ids:
-            outcomes = phase(detail_ids, links)
+            batches, outcomes = phase(detail_ids, links)
             for row in _crawl_rows(outcomes):
                 norm = _normalize_candidate_id(row.get('openalex_id'))
                 if norm:
                     held[norm] = (row, links)
             quota_error = _crawl_failures(outcomes, 'detail')
             detail_quota = quota_error is not None
+            if detail_quota:
+                for index, batch in enumerate(batches):
+                    ok, value = outcomes.get(index, (False, None))
+                    if value is None or isinstance(value, OpenAlexRateLimitExceeded):
+                        bare_ids.update(batch)
 
     if quota_error is not None:
         what = 'Expansion detail fetch stopped early' if detail_quota else 'Expansion stopped early'
@@ -606,8 +630,7 @@ def _downstream_level(pool, parents, level, max_depth, max_related, related_sort
             entry = held.get(cid)
             if entry:
                 parent_records.append((cid, entry[0]))
-            elif quota_error is not None:
-                # Quota stop: the id is kept without details (as _details_after_quota does).
+            elif cid in bare_ids:
                 parent_records.append((cid, {'openalex_id': cid}))
         records.append(parent_records)
     return records, quota_error
@@ -684,7 +707,10 @@ def _crawl_direction(
     level_items = list(base_items)
     level = 0
 
-    with ThreadPoolExecutor(max_workers=_CRAWL_IN_FLIGHT) as pool:
+    pool = ThreadPoolExecutor(max_workers=_CRAWL_IN_FLIGHT)
+    with _ACTIVE_STOP_LOCK:
+        _ACTIVE_STOP_EVENTS.add(stop_event)
+    try:
         while level_items:
             processed += len(level_items)  # leaves past max_depth too: they make no request
             if level >= max_depth:
@@ -726,6 +752,15 @@ def _crawl_direction(
                 break
             level_items = next_items
             level += 1
+    except BaseException:
+        # Unwinding (an error, SIGTERM's SystemExit): the workers still in flight start no other
+        # attempt or page, and nothing queued runs.
+        stop_event.set()
+        raise
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+        with _ACTIVE_STOP_LOCK:
+            _ACTIVE_STOP_EVENTS.discard(stop_event)
 
     return {
         'added': added,
@@ -1088,6 +1123,7 @@ def main():
             _emit({'event': 'progress', 'fetched': state['fetched'], 'expected': state['expected']})
 
         def on_sigterm(signum, frame):
+            _stop_active_crawls()  # no expansion request starts after the cancel
             db.finish_search_run(run_id, 'cancelled')
             db.close_connection()
             sys.exit(0)

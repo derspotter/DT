@@ -4,6 +4,9 @@ No test reaches the network: the OpenAlex session is a recorder answering from a
 works, and the rate limiter is a fake that never waits.
 """
 import importlib.util
+import json
+import signal
+import sys
 import threading
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
@@ -11,7 +14,7 @@ from urllib.parse import parse_qsl, urlsplit
 import pytest
 import requests
 
-from dl_lit import utils
+from dl_lit import OpenAlexScraper, utils
 from dl_lit.utils import FetchResult, OpenAlexRateLimitExceeded
 
 SCRIPT = Path(__file__).resolve().parents[2] / "backend" / "scripts" / "keyword_search.py"
@@ -120,7 +123,7 @@ class _Limiter:
         self.blocks = {}
         self.on_wait = on_wait
 
-    def wait_if_needed(self, service, units=1):
+    def wait_if_needed(self, service, units=1, stop_event=None):
         if self.on_wait is not None:
             self.on_wait()
         return True
@@ -163,11 +166,11 @@ def _capture_event(monkeypatch, mod, factory=threading.Event):
     return captured
 
 
-def _crawl(mod, base, depth, max_related, direction, limiter=None, sort="most_cited"):
+def _crawl(mod, base, depth, max_related, direction, limiter=None, sort="most_cited", mailto=None):
     all_items = list(base)
     global_ids = {mod._normalize_candidate_id(i["id"]) for i in base}
     stats = mod._crawl_direction(
-        base, depth, max_related, None, direction, all_items, global_ids, limiter or _Limiter(), related_sort=sort,
+        base, depth, max_related, mailto, direction, all_items, global_ids, limiter or _Limiter(), related_sort=sort,
     )
     return stats, all_items
 
@@ -341,6 +344,18 @@ def test_upstream_crossref_url_is_replaced_and_redirects_are_not_followed(monkey
 
 # --- the pool: at most 8 in flight, a shared stop ---------------------------------------------
 
+def _count_submissions(monkeypatch, mod):
+    submitted = []
+
+    class CountingPool(mod.ThreadPoolExecutor):
+        def submit(self, fn, *args, **kwargs):
+            submitted.append(fn)
+            return super().submit(fn, *args, **kwargs)
+
+    monkeypatch.setattr(mod, "ThreadPoolExecutor", CountingPool)
+    return submitted
+
+
 class _Admitted:
     """Counts the requests inside ``get``; ``all_in`` is set once ``n`` of them are."""
 
@@ -502,6 +517,7 @@ def test_a_worker_that_set_the_stop_before_its_future_completed_blocks_the_refil
             return value
 
     _capture_event(monkeypatch, mod, HoldEvent)
+    submitted = _count_submissions(monkeypatch, mod)
     others = _Admitted(7)
 
     def handler(call):
@@ -516,6 +532,7 @@ def test_a_worker_that_set_the_stop_before_its_future_completed_blocks_the_refil
     stats, _ = _crawl(mod, base, 1, 100, "downstream")
 
     assert seen == ["held"]  # the coordinator, woken by another future, saw the set event
+    assert len(submitted) == 8  # nothing submitted after the event, not even a future that would stop itself
     assert len(recorder.calls) == 8 and stats["quota_exhausted"] is True
 
 
@@ -523,28 +540,40 @@ def test_quota_stops_a_multipage_citing_fetch_and_a_pending_retry(monkeypatch, _
     recorder = _Recorder()
     mod = _setup(monkeypatch, recorder)
     events = _capture_event(monkeypatch, mod)
+    page_held = threading.Event()
+    backoff_held = threading.Event()
+    backoffs = []
+
+    def pause(seconds, stop_event=None):
+        backoffs.append(seconds)
+        backoff_held.set()
+        return stop_event.wait(GATE_TIMEOUT)  # the stop-aware backoff, held until the stop
+
+    monkeypatch.setattr(utils, "_pause", pause)
 
     def handler(call):
         if call.cites == "W1":
+            page_held.set()
             events[0].wait(GATE_TIMEOUT)  # page 1 answers once another request hit the quota
             return _Resp(200, {
                 "results": [_citing_row("W11"), _citing_row("W12")],
                 "meta": {"next_page": "https://api.openalex.org/works?filter=cites:W1&page=2"},
             })
         if call.cites == "W2":
+            # The quota answer comes only once W1's first page and W3's backoff are both held.
+            assert page_held.wait(GATE_TIMEOUT) and backoff_held.wait(GATE_TIMEOUT)
             return _quota_429()
         if call.cites == "W3":
             return _Resp(503)
         return None
 
     recorder.handler = handler
-    monkeypatch.setattr(utils.time, "sleep", lambda s: _offline.append(s) or events[0].wait(GATE_TIMEOUT))
     stats, all_items = _crawl(mod, [_work("W1"), _work("W2"), _work("W3")], 2, 100, "upstream")
 
     assert stats["quota_exhausted"] is True
     assert not any(c.query.get("page") == "2" for c in recorder.calls)  # page 2 never requested
     assert [c.cites for c in recorder.calls].count("W3") == 1  # the 503 got no second attempt
-    assert len(_offline) == 1
+    assert backoffs == [1] and _offline == []
     assert _ids(all_items[3:]) == ["W11", "W12"]  # page 1's rows are kept
 
 
@@ -579,11 +608,14 @@ def test_a_rank_phase_quota_stops_before_the_detail_phase(monkeypatch):
 
     assert stats["quota_exhausted"] is True
     assert recorder.of("detail") == [] and 1 <= len(recorder.of("rank")) <= 2
-    assert all(i["display_name"] is None for i in all_items[1:])  # kept as bare ids
+    # No candidate row came back: nothing is added and nothing counts as matched.
+    assert all_items[1:] == [] and stats["matched"] == 0 and stats["added"] == 0
 
 
 def test_failed_rank_batches_leave_ids_unranked_and_the_detail_phase_runs(monkeypatch, _offline):
     works = {f"W{i}": _work(f"W{i}", cited=i) for i in range(1, 151)}
+    backoffs = []
+    monkeypatch.setattr(utils, "_pause", lambda seconds, stop_event=None: backoffs.append(seconds) or False)
 
     def handler(call):
         if call.kind == "rank":
@@ -598,6 +630,7 @@ def test_failed_rank_batches_leave_ids_unranked_and_the_detail_phase_runs(monkey
 
     rank = recorder.of("rank")
     assert [c.ids[0] for c in rank].count("W1") == 3 and [c.ids[0] for c in rank].count("W101") == 1
+    assert backoffs == [1, 2]  # the 503 retries back off through the stop-aware pause
     assert len(recorder.of("detail")) == 1 and recorder.of("detail")[0].ids == [f"W{i}" for i in range(1, 31)]
     assert _ids(all_items[1:]) == [f"W{i}" for i in range(1, 31)]
     assert stats["quota_exhausted"] is False
@@ -618,3 +651,171 @@ def test_fetch_upstream_candidates_without_rows_returns_a_plain_list(monkeypatch
     assert mod._fetch_upstream_candidates(work, None, None, 5) == ["W5", "W6", "W5"]
     assert mod._collect_candidate_ids(work, 5, None, None, direction="upstream") == ([], ["W5", "W6"])
     assert all(set(k) == {"mailto", "max_citations", "raise_on_quota"} for k in sent)
+
+
+# --- fix round 1 ---------------------------------------------------------------------------------
+
+def test_a_refresh_quota_adds_no_titleless_results(monkeypatch):
+    works = {"W1": _work("W1"), "W2": _work("W2")}
+
+    def handler(call):
+        return _quota_429() if "W1001" in call.ids else None
+
+    recorder = _Recorder(works, handler=handler)
+    mod = _setup(monkeypatch, recorder)
+    base = [{"id": _url("W1001"), "display_name": "no refs"}, _work("W1002", refs=["W1", "W2"])]
+    stats, all_items = _crawl(mod, base, 2, 10, "downstream")
+
+    assert stats["quota_exhausted"] is True and len(recorder.calls) == 1  # no rank or detail phase
+    assert all_items[2:] == [] and stats["matched"] == 0 and stats["added"] == 0
+
+
+def test_an_ordinary_failed_batch_stays_unadded_when_a_sibling_hits_quota(monkeypatch):
+    works = {f"W{i}": _work(f"W{i}") for i in range(1, 301)}
+    answered = _Admitted(2)
+
+    def handler(call):
+        if call.ids[0] == "W101":  # quota, once the redirect batch and the good batch have answered
+            assert answered.all_in.wait(GATE_TIMEOUT)
+            return _quota_429()
+        answered.enter()
+        if call.ids[0] == "W1":
+            return _Resp(302, headers={"Location": "https://elsewhere.example/x"})
+        return None
+
+    recorder = _Recorder(works, handler=handler)
+    mod = _setup(monkeypatch, recorder)
+    stats, all_items = _crawl(mod, [_work("W1000", refs=list(works))], 1, 0, "downstream")
+
+    assert stats["quota_exhausted"] is True and len(recorder.calls) == 3
+    ids = _ids(all_items[1:])
+    assert ids == [f"W{i}" for i in range(101, 301)]  # the redirect batch's ids are not added
+    assert all(i["display_name"] is None for i in all_items[1:101])  # the quota batch: bare ids
+    assert all(i["display_name"] for i in all_items[101:])
+
+
+def test_mailto_is_an_encoded_parameter_never_part_of_the_url(monkeypatch):
+    mailto = "me@example.org&select=id&per-page=200&x=1"
+    works = {w: _work(w, cited=int(w[1:])) for w in ("W1", "W2", "W3")}
+    recorder = _Recorder(works, citing={"W9": [_citing_row("W90")]})
+    mod = _setup(monkeypatch, recorder)
+    _crawl(mod, [_work("W100", refs=["W1", "W2", "W3"])], 1, 2, "downstream", mailto=mailto)  # rank + detail
+    _crawl(mod, [_work("W9")], 1, 2, "upstream", mailto=mailto)
+
+    assert {c.kind for c in recorder.calls} == {"rank", "detail", "cites"}
+    for call in recorder.calls:
+        assert "mailto" not in urlsplit(call.url).query and "x" not in call.query
+        assert call.query["mailto"] == mailto
+        assert call.query["per-page"] != "200" and call.query["select"] != "id"
+
+
+def test_the_limiter_wait_ends_as_soon_as_the_stop_event_is_set(monkeypatch, _offline):
+    limiter = utils.ServiceRateLimiter({"default": {"limit": 1000, "window": 1}, "openalex": {"limit": 1000, "window": 1}})
+    limiter.impose_block("openalex", 3600)  # a long Retry-After block from another answer
+    waits = []
+    waiting = threading.Event()
+
+    class WatchedEvent(threading.Event):
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            waiting.set()
+            return super().wait(timeout)
+
+    stop = WatchedEvent()
+    recorder = _Recorder({"W1": _work("W1")})
+    raised = []
+
+    def worker():
+        try:
+            OpenAlexScraper.fetch_work_details_batch(
+                ["W1"], limiter, include_links=False, mailto="m@example.org", session=recorder,
+                stop_event=stop, billable=True, allow_redirects=False,
+            )
+        except OpenAlexRateLimitExceeded as exc:
+            raised.append(exc)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    assert waiting.wait(GATE_TIMEOUT)  # held in the limiter, on the stop event
+    stop.set()  # another request hit the quota
+    thread.join(GATE_TIMEOUT)
+
+    assert not thread.is_alive() and len(raised) == 1
+    assert recorder.calls == [] and _offline == []  # no request, and no plain sleep
+    assert len(waits) == 1 and waits[0] > 3000  # it waited on the event for the block, not a sleep
+
+
+def test_sigterm_sets_the_crawl_stop_and_no_request_is_admitted_after_it(monkeypatch, tmp_path, capsys):
+    recorder = _Recorder()
+    mod = _setup(monkeypatch, recorder)
+    monkeypatch.setattr(mod, "get_global_rate_limiter", lambda: _Limiter())
+    monkeypatch.setattr(utils, "_pause", lambda seconds, stop_event=None: stop_event.wait(GATE_TIMEOUT))
+    events = _capture_event(monkeypatch, mod)
+    submitted = _count_submissions(monkeypatch, mod)
+    base = [_work(f"W{i}") for i in range(1, 13)]
+    main_thread = threading.main_thread().ident
+    w2_in = threading.Event()
+    after_stop = []
+
+    def handler(call):
+        after_stop.append(events[0].is_set())
+        if call.cites == "W1":
+            assert w2_in.wait(GATE_TIMEOUT)
+            signal.pthread_kill(main_thread, signal.SIGTERM)  # the cancel endpoint's SIGTERM
+            events[0].wait(GATE_TIMEOUT)
+            return _Resp(200, {"results": [_citing_row("W91")],
+                               "meta": {"next_page": "https://api.openalex.org/works?filter=cites:W1&page=2"}})
+        if call.cites == "W2":
+            w2_in.set()
+            events[0].wait(GATE_TIMEOUT)
+            return _Resp(503)
+        return None
+
+    recorder.handler = handler
+
+    def fake_search(**kwargs):
+        kwargs["on_page"](base, {"count": len(base)})
+        return base
+
+    monkeypatch.setattr(mod, "search_openalex", fake_search)
+    finished = []
+    real_finish = mod.DatabaseManager.finish_search_run
+
+    def finish(self, run_id, status, *args, **kwargs):
+        finished.append((status, bool(events) and events[0].is_set()))
+        return real_finish(self, run_id, status, *args, **kwargs)
+
+    monkeypatch.setattr(mod.DatabaseManager, "finish_search_run", finish)
+    monkeypatch.setattr(sys, "argv", [
+        "x", "--db-path", str(tmp_path / "t.db"), "--query", "q", "--corpus-id", "1",
+        "--include-upstream", "--no-include-downstream", "--related-depth-upstream", "1", "--max-related", "10",
+    ])
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        with pytest.raises(SystemExit) as excinfo:
+            mod.main()
+        assert excinfo.value.code == 0
+    finally:
+        signal.signal(signal.SIGTERM, previous if callable(previous) or previous in (signal.SIG_DFL, signal.SIG_IGN) else signal.SIG_DFL)
+
+    assert finished == [("cancelled", True)]  # the handler set the crawl's stop before anything else
+    assert after_stop and not any(after_stop)  # no HTTP admission after the stop
+    assert not any(c.query.get("page") == "2" for c in recorder.calls)  # no second page
+    assert [c.cites for c in recorder.calls].count("W2") == 1  # no retry
+    assert len(submitted) <= len(base) and len(recorder.calls) <= len(submitted)
+    events_out = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines() if line.startswith("{")]
+    from dl_lit.db_manager import DatabaseManager
+
+    db = DatabaseManager(db_path=tmp_path / "t.db")
+    status = db.conn.execute("SELECT status FROM search_runs WHERE id = ?", (events_out[0]["runId"],)).fetchone()[0]
+    db.close_connection()
+    assert status == "cancelled"
+
+
+def test_the_legacy_detail_wrapper_returns_no_publication_date(monkeypatch):
+    def fake_request(**kwargs):
+        return {"results": [_work("W1", date="2011-02-03")]}
+
+    monkeypatch.setattr(OpenAlexScraper, "openalex_request_json", fake_request)
+    rows = OpenAlexScraper.fetch_referenced_work_details(["W1"], None)
+    assert len(rows) == 1 and "publication_date" not in rows[0] and rows[0]["cited_by_count"] == 0

@@ -176,9 +176,11 @@ def fetch_citing_work_ids(
     )
     if include_links:
         select_fields += ",referenced_works,cited_by_api_url"
-    url = f"{openalex_url}&select={select_fields}&per-page=100&mailto={mailto}"
+    url = f"{openalex_url}&select={select_fields}&per-page=100"
     if api_key:
         url = f"{url}&api_key={quote_plus(api_key)}"
+    # Sent as an encoded parameter: a caller-supplied value can never add query parameters.
+    request_params = {'mailto': mailto} if mailto else None
     page = 1
 
     print(f"Fetching citing works from: {_redact_api_key(cited_by_url)} (max: {max_citations})")
@@ -189,7 +191,7 @@ def fetch_citing_work_ids(
             http = session or requests
             data = openalex_request_json(
                 url=url,
-                params={'api_key': api_key} if api_key else None,
+                params=request_params,
                 headers={"Accept": "application/json"},
                 timeout=timeout,
                 session=http,
@@ -322,11 +324,13 @@ def fetch_work_details_batch(
         select_fields = select
     url = (
         f"https://api.openalex.org/works?filter=openalex_id:{ids_query}"
-        f"&select={select_fields}&per-page={len(ids)}&mailto={mailto}"
+        f"&select={select_fields}&per-page={len(ids)}"
     )
+    # mailto (caller-supplied) goes as an encoded parameter, never into the URL text.
+    params = {key: value for key, value in (('mailto', mailto), ('api_key', api_key)) if value}
     data = openalex_request_json(
         url=url,
-        params={'api_key': api_key} if api_key else None,
+        params=params or None,
         headers={"Accept": "application/json"},
         timeout=timeout,
         session=session or requests,
@@ -408,6 +412,8 @@ def fetch_referenced_work_details(
                 timeout=timeout,
                 api_key=api_key,
             )
+            for row in batch_results:
+                row.pop('publication_date', None)  # the crawl's field; these callers see no change
             return batch_results, None, None
 
         except OpenAlexRateLimitExceeded as e:
