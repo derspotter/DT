@@ -56,9 +56,12 @@ export function attachLogSocket(
     return corpusId !== null && record.corpusIds.has(corpusId);
   }
 
-  function deliver(text, corpusId) {
+  // `userId`, when given, narrows delivery to that user's sockets (still
+  // subject to canReceive); stub sockets have no user and keep receiving.
+  function deliver(text, corpusId, userId = null) {
     clients.forEach((record) => {
       if (record.ws.readyState !== record.ws.OPEN) return;
+      if (userId !== null && !record.stub && String(record.userId) !== String(userId)) return;
       if (canReceive(record, corpusId)) record.ws.send(text);
     });
   }
@@ -108,9 +111,12 @@ export function attachLogSocket(
       appendLogLine(formatted);
       deliver(formatted, logLineCorpusId(formatted));
     },
-    broadcastEvent(payload) {
+    // An extraction attempt's events go to the initiating user only
+    // (`target.userId`, FE-73); a user id is never part of a frame.
+    broadcastEvent(payload, target) {
       if (!payload || typeof payload !== 'object') return;
-      deliver(JSON.stringify(payload), eventCorpusId(payload));
+      const { user_id: _userId, ...frame } = payload;
+      deliver(JSON.stringify(frame), eventCorpusId(payload), target?.userId ?? null);
     },
     close() {
       clients.forEach((record) => record.ws.terminate());

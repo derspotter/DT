@@ -1,4 +1,4 @@
-import { tableExists, tableHasColumn } from './dbHelpers.js'
+import { cachedStatement, tableExists, tableHasColumn } from './dbHelpers.js'
 
 const nonNegInt = (value, fallback) => {
   const n = Math.trunc(Number(value))
@@ -46,9 +46,10 @@ export function resetWorkStateMemo() {
 }
 
 export function memoised(db, key, compute, { ttlMs = null } = {}) {
-  const { dataVersion, totalChanges } = db
-    .prepare('SELECT (SELECT data_version FROM pragma_data_version) AS dataVersion, total_changes() AS totalChanges')
-    .get()
+  const { dataVersion, totalChanges } = cachedStatement(
+    db,
+    'SELECT (SELECT data_version FROM pragma_data_version) AS dataVersion, total_changes() AS totalChanges'
+  ).get()
   let perDb = memo.get(db)
   if (!perDb) {
     perDb = { committedChanges: null, entries: new Map() }
@@ -74,7 +75,7 @@ export function noteCommittedState(db) {
     perDb = { committedChanges: null, entries: new Map() }
     memo.set(db, perDb)
   }
-  perDb.committedChanges = db.prepare('SELECT total_changes() AS n').get().n
+  perDb.committedChanges = cachedStatement(db, 'SELECT total_changes() AS n').get().n
 }
 
 // Corpora up to this many members are read through corpus_works (JOIN-driven,
@@ -84,9 +85,10 @@ export const SMALL_CORPUS_LIMIT = 5000
 
 // Size class of a corpus: a LIMIT-ed count over its corpus_works range.
 export function corpusIsSmall(db, corpusId, limit = SMALL_CORPUS_LIMIT) {
-  return memoised(db, `small\u0000${corpusId}\u0000${limit}`, () => db
-    .prepare('SELECT COUNT(*) AS n FROM (SELECT 1 FROM corpus_works WHERE corpus_id = ? LIMIT ?)')
-    .get(corpusId, limit + 1).n <= limit)
+  return memoised(db, `small\u0000${corpusId}\u0000${limit}`, () => cachedStatement(
+    db,
+    'SELECT COUNT(*) AS n FROM (SELECT 1 FROM corpus_works WHERE corpus_id = ? LIMIT ?)'
+  ).get(corpusId, limit + 1).n <= limit)
 }
 
 // One grouped read of (metadata_status, download_status) pairs, the only full
@@ -94,7 +96,8 @@ export function corpusIsSmall(db, corpusId, limit = SMALL_CORPUS_LIMIT) {
 // lease columns inside the CASE sums keep it answerable from idx_works_state.
 // Small corpora are driven from corpus_works (JOIN); large ones and the global
 // scope walk works with an EXISTS membership probe. An explicit nowSec bypasses
-// the memo (a memoised entry was computed for an earlier now).
+// the memo (a memoised entry was computed for an earlier now). The SQL is one
+// of six fixed variants (lease columns x scope), so its statement is cached.
 export function readWorkStateCounts(db, corpusId, { nowSec, smallCorpusLimit = SMALL_CORPUS_LIMIT } = {}) {
   const scoped = corpusId !== null && corpusId !== undefined
   const compute = () => {
@@ -106,7 +109,7 @@ export function readWorkStateCounts(db, corpusId, { nowSec, smallCorpusLimit = S
         ? 'FROM corpus_works cw JOIN works w ON w.id = cw.work_id WHERE cw.corpus_id = ?'
         : 'FROM works w WHERE EXISTS (SELECT 1 FROM corpus_works cw WHERE cw.corpus_id = ? AND cw.work_id = w.id)'
     }
-    return db.prepare(`
+    return cachedStatement(db, `
       SELECT w.metadata_status, w.download_status, COUNT(*) AS n,
         ${leased
           ? `SUM(CASE WHEN w.metadata_status = 'in_progress' AND w.metadata_lease_expires_at > ? THEN 1 ELSE 0 END) AS live_meta,
@@ -180,8 +183,9 @@ function readDownloads(db, { corpusId = null, limit = 200, offset = 0 } = {}) {
   const join = scoped ? 'JOIN corpus_works cw ON cw.work_id = w.id' : ''
   const where = `WHERE ${scoped ? 'cw.corpus_id = ? AND ' : ''}w.download_status IN ('queued', 'in_progress', 'downloaded')`
   const params = scoped ? [corpusId] : []
-  const total = db.prepare(`SELECT COUNT(*) AS n FROM works w ${join} ${where}`).get(...params).n
-  const rows = db.prepare(`
+  // Two fixed variants each (scoped or not): cached statements.
+  const total = cachedStatement(db, `SELECT COUNT(*) AS n FROM works w ${join} ${where}`).get(...params).n
+  const rows = cachedStatement(db, `
     SELECT w.id, w.title, w.download_status, w.download_attempt_count, w.downloaded_at
     FROM works w
     ${join}
@@ -219,7 +223,8 @@ export function listIngestRuns(db, { corpusId = null, limit = 20 } = {}) {
          ON ism.ingest_source = ie.ingest_source
         AND ism.corpus_id = COALESCE(ie.corpus_id, 0)`
     : ''
-  const runs = db.prepare(`
+  // Four fixed variants (metadata table x scope): a cached statement.
+  const runs = cachedStatement(db, `
     SELECT ie.ingest_source,
            COUNT(*) AS entry_count,
            MAX(ie.created_at) AS last_created_at,

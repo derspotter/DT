@@ -4,7 +4,7 @@ import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import Database from 'better-sqlite3'
-import { listCorpus, CORPUS_SORT_KEYS } from '../src/corpusList.js'
+import { listCorpus, CORPUS_SORT_KEYS, ensureWorkSortKeys, refreshWorkSortKeys } from '../src/corpusList.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const SCRIPT = path.join(HERE, '..', 'scripts', 'corpus_list.py')
@@ -29,23 +29,36 @@ let tempDir
 let dbPath
 let db
 
+// The golden fixture three ways: as is (no work_sort_keys table, today's SQL),
+// with the table and every key refreshed, and with the table but every key
+// stale (each key read falls back to its JS function).
+const VARIANTS = ['plain', 'keyed', 'stale']
+const variants = {}
+
 beforeAll(() => {
   tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dt-corpus-list-'))
-  dbPath = path.join(tempDir, 'corpus.db')
-  db = new Database(dbPath)
-  db.exec(fs.readFileSync(FIXTURE, 'utf8'))
+  for (const name of VARIANTS) {
+    const file = path.join(tempDir, `corpus-${name}.db`)
+    const handle = new Database(file)
+    handle.exec(fs.readFileSync(FIXTURE, 'utf8'))
+    if (name !== 'plain') ensureWorkSortKeys(handle)
+    if (name === 'keyed') while (refreshWorkSortKeys(handle).remaining);
+    variants[name] = { db: handle, path: file }
+  }
+  db = variants.plain.db
+  dbPath = variants.plain.path
 })
 
 afterAll(() => {
-  db?.close()
+  for (const { db: handle } of Object.values(variants)) handle.close()
   if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true })
 })
 
-function viaScript(args) {
+function viaScript(args, file = dbPath) {
   // corpus_list.py answers with stub data whenever RAG_FEEDER_STUB is set at all.
   const env = { ...process.env }
   delete env.RAG_FEEDER_STUB
-  return JSON.parse(execFileSync(PY, [SCRIPT, '--db-path', dbPath, ...args], { encoding: 'utf8', env }))
+  return JSON.parse(execFileSync(PY, [SCRIPT, '--db-path', file, ...args], { encoding: 'utf8', env }))
 }
 
 // Maps the CLI-style argument list of corpus_list.py onto listCorpus options.
@@ -76,26 +89,72 @@ const CASES = [
   ['--q', 'labour', '--sort', 'seed:asc', '--limit', '2', '--offset', '1'], ['--q', 'no such needle'],
 ]
 
+// Corpus 3 holds the label-key cases (padded ingest_source, padded duplicate
+// keys, tied markers); the seed sort orders by those labels.
+const CORPUS3_CASES = [
+  [], ['--sort', 'seed:asc'], ['--sort', 'seed:desc'], ['--sort', 'title:asc'], ['--q', 'work'],
+  ['--q', 'work', '--sort', 'seed:desc', '--limit', '2', '--offset', '1'], ['--limit', '1', '--offset', '1'],
+]
+
 const goldenTest = HAS_PY ? test : test.skip
-const GOLDEN = CASES.map((args) => [args])
+const GOLDEN = VARIANTS.flatMap((variant) => [
+  ...CASES.map((args) => [variant, 1, args]),
+  ...CORPUS3_CASES.map((args) => [variant, 3, args]),
+])
 const goldenEach = HAS_PY ? test.each(GOLDEN) : test.skip.each(GOLDEN)
 
-goldenEach('matches corpus_list.py for %j', (args) => {
-  const expected = viaScript(['--corpus-id', '1', ...args])
-  const actual = listCorpus(db, parseArgs(args, { corpusId: 1 }))
+goldenEach('%s: matches corpus_list.py for corpus %i, %j', (variant, corpusId, args) => {
+  const { db: target, path: file } = variants[variant]
+  const expected = viaScript(['--corpus-id', String(corpusId), ...args], file)
+  const actual = listCorpus(target, parseArgs(args, { corpusId }))
   expect(actual).toEqual(withStageTotal(expected))
 })
 
-goldenTest('no corpus selected lists every work and uses created_at for added_at', () => {
-  const actual = listCorpus(db, { corpusId: null, limit: 200, offset: 0, q: '', sort: '' })
-  expect(actual).toEqual(withStageTotal(viaScript([])))
-  expect(actual.total).toBe(18)
+test('the keyed variant has every key computed and the stale one none', () => {
+  const stale = (handle) => handle.prepare('SELECT COUNT(*) AS n FROM work_sort_keys WHERE search_text IS NULL').get().n
+  const works = db.prepare('SELECT COUNT(*) AS n FROM works').get().n
+  expect(stale(variants.keyed.db)).toBe(0)
+  expect(stale(variants.stale.db)).toBe(works)
+})
+
+const goldenVariants = HAS_PY ? test.each(VARIANTS) : test.skip.each(VARIANTS)
+
+goldenVariants('%s: no corpus selected lists every work and uses created_at for added_at', (variant) => {
+  const { db: target, path: file } = variants[variant]
+  const actual = listCorpus(target, { corpusId: null, limit: 200, offset: 0, q: '', sort: '' })
+  expect(actual).toEqual(withStageTotal(viaScript([], file)))
+  expect(actual.total).toBe(21)
   expect(actual.items.find((i) => i.id === 1).added_at).toBe('2025-01-01 00:00:01')
 })
 
-goldenTest('no corpus selected, sorted by seed, matches the script', () => {
-  expect(listCorpus(db, { corpusId: null, limit: 200, offset: 0, q: '', sort: 'seed:asc' }))
-    .toEqual(withStageTotal(viaScript(['--sort', 'seed:asc'])))
+goldenVariants('%s: no corpus selected, sorted by seed, matches the script', (variant) => {
+  const { db: target, path: file } = variants[variant]
+  for (const args of [['--sort', 'seed:asc'], ['--sort', 'seed:desc'], ['--q', 'work', '--sort', 'seed:asc']]) {
+    expect(listCorpus(target, parseArgs(args, { corpusId: null }))).toEqual(withStageTotal(viaScript(args, file)))
+  }
+})
+
+test('labels match padded ingest_source keys, and of two keys normalizing alike the later row wins', () => {
+  const byId = Object.fromEntries(listCorpus(db, { corpusId: 3 }).items.map((i) => [i.id, i]))
+  expect(byId[19]).toMatchObject({ source_type: 'pdf', source_key: 'pdfPad', source_label: 'Padded Seed — Pat Pad' })
+  expect(byId[20]).toMatchObject({ source_type: 'pdf', source_key: 'k', source_label: 'K second' })
+  // Unscoped, the (None, key) entries resolve the same way.
+  const all = Object.fromEntries(listCorpus(db, { corpusId: null }).items.map((i) => [i.id, i]))
+  expect(all[19].source_label).toBe('Padded Seed — Pat Pad')
+  expect(all[20].source_label).toBe('K second')
+})
+
+test('of two markers with equal marked_at the later-inserted one wins', () => {
+  // Work 21's markers: 'search' 7 first, then 'pdf' with a U+00A0-padded key.
+  for (const page of [{}, { limit: 1, offset: 2 }, { sort: 'seed:asc' }, { q: 'tied' }]) {
+    const item = listCorpus(db, { corpusId: 3, ...page }).items.find((i) => i.id === 21)
+    expect(item).toMatchObject({ source_type: 'pdf', source_key: 'pdfPad', source_label: 'Padded Seed — Pat Pad' })
+  }
+})
+
+goldenTest('corpus_list.py breaks a marked_at tie toward the later-inserted marker too', () => {
+  const item = viaScript(['--corpus-id', '3']).items.find((i) => i.id === 21)
+  expect(item).toMatchObject({ source_type: 'pdf', source_key: 'pdfPad', source_label: 'Padded Seed — Pat Pad' })
 })
 
 test('treats % and _ in q literally', () => {
@@ -144,6 +203,77 @@ test('status counts come from the grouped work-state read, not a per-row STATUS_
     seen.length = 0
     listCorpus(copy, { corpusId: 1, limit: 200, offset: 0, q: 'labour', sort: '' })
     expect(seen.some((sql) => /GROUP BY/.test(sql) && sql.includes('lower(trim('))).toBe(true)
+  } finally {
+    copy.close()
+  }
+})
+
+// --- Page-scoped labels -------------------------------------------------------
+
+// Wraps prepare so every statement's .all results are recorded with its SQL.
+function recordReads(target) {
+  const reads = []
+  const original = target.prepare.bind(target)
+  target.prepare = (sql) => {
+    const stmt = original(sql)
+    const all = stmt.all.bind(stmt)
+    stmt.all = (...args) => {
+      const rows = all(...args)
+      reads.push({ sql, args, rows })
+      return rows
+    }
+    return stmt
+  }
+  return reads
+}
+
+test('the scoped PDF-label read is an index search on corpus_id', () => {
+  const copy = freshDb()
+  try {
+    const reads = recordReads(copy)
+    listCorpus(copy, { corpusId: 3 })
+    const pdfRead = reads.find((r) => /FROM\s+ingest_source_metadata/.test(r.sql))
+    expect(pdfRead).toBeDefined()
+    delete copy.prepare
+    const plan = copy.prepare(`EXPLAIN QUERY PLAN ${pdfRead.sql}`).all(...pdfRead.args).map((row) => row.detail).join('\n')
+    expect(plan).toMatch(/SEARCH ingest_source_metadata USING .*\(corpus_id=\?\)/)
+  } finally {
+    copy.close()
+  }
+})
+
+test('a page reads the search labels and markers of its own rows only', () => {
+  const copy = freshDb()
+  try {
+    copy.transaction(() => {
+      const run = copy.prepare('INSERT INTO search_runs (id, query) VALUES (?, ?)')
+      for (let i = 0; i < 1000; i += 1) run.run(1000 + i, `extra ${i}`)
+      // Markers on works that are not on the page, in the requested corpus.
+      const mark = copy.prepare("INSERT INTO seed_candidates_in_corpus (corpus_id, work_id, source_type, source_key, marked_at) VALUES (1, ?, 'search', ?, '2026-01-01 00:00:00')")
+      for (let i = 0; i < 1000; i += 1) mark.run(5000 + i, String(1000 + i))
+      // Several markers on returned works (6 and 5 are on the default first page).
+      for (const [workId, key] of [[6, '1001'], [6, '1002'], [6, '7'], [5, '1003'], [5, '1004']]) mark.run(workId, key)
+    })()
+    const reads = recordReads(copy)
+    const result = listCorpus(copy, { corpusId: 1, limit: 5 })
+    delete copy.prepare
+    const pageIds = result.items.map((i) => i.id)
+    expect(pageIds).toEqual([6, 5, 8, 7, 1])
+
+    const markerReads = reads.filter((r) => /FROM\s+seed_candidates_in_corpus/.test(r.sql))
+    expect(markerReads).toHaveLength(1)
+    const markerRows = markerReads[0].rows
+    expect(markerRows.every((row) => pageIds.includes(row.work_id))).toBe(true)
+    // 2 fixture markers on work 1 plus the 5 added on works 6 and 5.
+    expect(markerRows).toHaveLength(7)
+
+    const searchReads = reads.filter((r) => /FROM\s+search_runs/.test(r.sql))
+    expect(searchReads).toHaveLength(1)
+    // The page's search keys: run_id 42 (work 6), 7 (work 5, work 1's marker),
+    // and the newest markers' keys; at most one row per key.
+    const pageSearchKeys = new Set(['42', '7', '1001', '1002', '1003', '1004'])
+    expect(searchReads[0].rows.length).toBeLessThanOrEqual(pageSearchKeys.size)
+    expect(searchReads[0].rows.every((row) => pageSearchKeys.has(String(row.id)))).toBe(true)
   } finally {
     copy.close()
   }

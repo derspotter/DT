@@ -5,8 +5,9 @@ import json
 import os
 import signal
 import sys
+import threading
 import traceback
-from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from _bootstrap import ensure_import_paths
 
@@ -21,7 +22,7 @@ if str(DL_LIT_PROJECT) not in sys.path:
 from dl_lit.OpenAlexScraper import (
     citing_works_url,
     fetch_citing_work_ids,
-    fetch_referenced_work_details,
+    fetch_work_details_batch,
 )
 from dl_lit.db_manager import DatabaseManager
 from dl_lit.identifiers import (
@@ -40,6 +41,7 @@ from dl_lit.keyword_search import (
 )
 from dl_lit.utils import (
     OpenAlexRateLimitExceeded,
+    OpenAlexRedirectNotFollowed,
     get_global_rate_limiter,
     get_openalex_session,
     openalex_request_json,
@@ -283,15 +285,20 @@ def _quota_partial(exc):
     return list(getattr(exc, 'partial', None) or [])
 
 
-def _citing_metadata(exc):
-    """The citing works a quota-stopped citing fetch already returned, by normalised id."""
+def _citing_metadata_from(items):
+    """Citing rows by normalised id, in order; the first row wins."""
     known = {}
-    for item in getattr(exc, 'partial_candidate_items', None) or []:
+    for item in items or []:
         if isinstance(item, dict):
             norm = _normalize_candidate_id(item.get('openalex_id') or item.get('id'))
             if norm and norm not in known:
                 known[norm] = item
     return known
+
+
+def _citing_metadata(exc):
+    """The citing works a quota-stopped citing fetch already returned, by normalised id."""
+    return _citing_metadata_from(getattr(exc, 'partial_candidate_items', None))
 
 
 def _details_after_quota(exc, candidate_ids, known=None):
@@ -315,7 +322,22 @@ def _details_after_quota(exc, candidate_ids, known=None):
     return details
 
 
-def _fetch_upstream_candidates(work, rate_limiter, mailto, max_related, related_sort=DEFAULT_RELATED_SORT):
+def _fetch_upstream_candidates(
+    work,
+    rate_limiter,
+    mailto,
+    max_related,
+    related_sort=DEFAULT_RELATED_SORT,
+    *,
+    with_rows=False,
+    include_links=False,
+    session=None,
+    stop_event=None,
+    billable=None,
+):
+    """The ids of the works citing ``work`` (one citing list, sorted by ``related_sort``, capped at
+    ``max_related``). With ``with_rows`` it returns ``(ids, rows)``: the ids and their citing rows,
+    both deduplicated by normalised OpenAlex id (first wins)."""
     # A stored URL that is not an OpenAlex one (the Crossref mapping's) gives way to `cites:`.
     cited_by_url = citing_works_url(work.get('cited_by_api_url'), work.get('id'))
     if not cited_by_url:
@@ -328,7 +350,7 @@ def _fetch_upstream_candidates(work, rate_limiter, mailto, max_related, related_
             cited_by_url = f'{OPENALEX_WORKS_URL}?filter=cites:{work_id}'
 
     if not cited_by_url:
-        return []
+        return ([], []) if with_rows else []
 
     # Ask OpenAlex to order the cited-by feed, so the first page it paginates
     # already holds the top-ranked citing works rather than an arbitrary slice.
@@ -337,6 +359,14 @@ def _fetch_upstream_candidates(work, rate_limiter, mailto, max_related, related_
         separator = '&' if '?' in cited_by_url else '?'
         cited_by_url = f'{cited_by_url}{separator}sort={sort_value}'
 
+    options = {}
+    if with_rows:
+        options = {
+            'include_links': include_links,
+            'session': session,
+            'stop_event': stop_event,
+            'billable': billable,
+        }
     try:
         citing_items = fetch_citing_work_ids(
             cited_by_url,
@@ -344,6 +374,7 @@ def _fetch_upstream_candidates(work, rate_limiter, mailto, max_related, related_
             mailto=mailto or 'spott@wzb.eu',
             max_citations=max_related if max_related and max_related > 0 else 100,
             raise_on_quota=True,
+            **options,
         )
     except OpenAlexRateLimitExceeded as exc:
         # The exception travels on; the works fetched before it go with it (their ids, and
@@ -351,7 +382,10 @@ def _fetch_upstream_candidates(work, rate_limiter, mailto, max_related, related_
         exc.partial_candidate_items = _quota_partial(exc)
         exc.partial_candidate_ids = list(dict.fromkeys(_extract_openalex_ids(exc.partial_candidate_items)))
         raise
-    return _extract_openalex_ids(citing_items)
+    if not with_rows:
+        return _extract_openalex_ids(citing_items)
+    rows = _citing_metadata_from(citing_items)
+    return list(rows), list(rows.values())
 
 
 def _collect_candidate_ids(
@@ -388,6 +422,290 @@ def _collect_candidate_ids(
     return [], []
 
 
+# Keyword-crawl batching (D9): every request of a crawl goes through one pool of at most 8 in
+# flight, is billable, refuses redirects and shares the crawl's stop event.
+_CRAWL_IN_FLIGHT = 8
+_CRAWL_BATCH = 100
+_CRAWL_RANK_SELECT = 'id,cited_by_count,publication_date'
+
+
+class _TerminatingFlag:
+    """Set by the SIGTERM handler. A plain attribute, so the handler takes no lock: it may
+    interrupt the main thread anywhere, even inside a crawl's own ``Event.set()``."""
+
+    __slots__ = ('value',)
+
+    def __init__(self):
+        self.value = False
+
+    def set(self):
+        self.value = True
+
+    def is_set(self):
+        return self.value
+
+
+_TERMINATING = _TerminatingFlag()
+
+
+class _CrawlStopEvent(threading.Event):
+    """A crawl's stop: its own event (quota) or the process-wide ``_TERMINATING`` (SIGTERM).
+
+    Every stop check (before and after the limiter, the limiter's and the backoff's waits, the
+    refill) goes through ``is_set``/``wait``. A wait already in progress when SIGTERM arrives ends
+    when the unwinding crawl sets its own event (``_crawl_direction``'s ``except BaseException``).
+    """
+
+    def is_set(self):
+        return threading.Event.is_set(self) or _TERMINATING.is_set()
+
+    def wait(self, timeout=None):
+        if self.is_set():
+            return True
+        return super().wait(timeout) or _TERMINATING.is_set()
+
+
+def _new_stop_event():
+    return _CrawlStopEvent()
+
+
+def _id_batches(ids):
+    return [ids[start:start + _CRAWL_BATCH] for start in range(0, len(ids), _CRAWL_BATCH)]
+
+
+# A request that failed: the crawl warns and goes on without that batch. A JSON decode error
+# is the ValueError of an unparsable answer.
+_ORDINARY_CRAWL_FAILURES = (requests.RequestException, OpenAlexRedirectNotFollowed, json.JSONDecodeError)
+
+
+def _run_crawl_requests(pool, tasks, stop_event):
+    """Run ``tasks`` (``(key, fn)`` pairs, in order) with at most 8 in flight.
+
+    Completed futures are inspected before every refill, and the stop event is checked right
+    before each submission (a worker sets it when it sees the quota error, possibly before its
+    own future has completed). Once it is set nothing new is submitted; the requests in flight
+    are waited for and kept. Returns ``{key: (ok, result_or_exception)}`` for the submitted tasks.
+    """
+    outcomes = {}
+    pending = {}
+    remaining = iter(tasks)
+    while True:
+        while len(pending) < _CRAWL_IN_FLIGHT and not stop_event.is_set():
+            task = next(remaining, None)
+            if task is None:
+                break
+            key, fn = task
+            if stop_event.is_set():  # recheck right before the submission
+                break
+            pending[pool.submit(fn)] = key
+        if not pending:
+            return outcomes
+        done, _ = wait(list(pending), return_when=FIRST_COMPLETED)
+        for future in done:
+            key = pending.pop(future)
+            try:
+                outcomes[key] = (True, future.result())
+            except OpenAlexRateLimitExceeded as exc:
+                stop_event.set()  # already set by the worker; a no-op then
+                outcomes[key] = (False, exc)
+            except _ORDINARY_CRAWL_FAILURES as exc:  # an ordinary batch failure; the crawl continues
+                outcomes[key] = (False, exc)
+            # Anything else (a bug in row mapping, say) propagates: the run fails.
+
+
+def _crawl_failures(outcomes, what):
+    """Warn about ordinary failures; return the first quota error in request order, if any."""
+    quota_error = None
+    for key in sorted(outcomes):
+        ok, value = outcomes[key]
+        if ok:
+            continue
+        if isinstance(value, OpenAlexRateLimitExceeded):
+            quota_error = quota_error or value
+        else:
+            print(f"[OpenAlex WARN] Expansion {what} request failed: {type(value).__name__}: {redact_openalex_key(value)}")
+    return quota_error
+
+
+def _crawl_rows(outcomes):
+    """The rows of the successful batch requests, in request order."""
+    for key in sorted(outcomes):
+        ok, rows = outcomes[key]
+        if ok:
+            yield from rows
+
+
+def _rank_kept_ids(unique_ids, metrics, related_sort, max_related):
+    """The top ``max_related`` ids by the light rank rows, as _rank_candidate_ids orders them:
+    ranked ids by the sort key descending (ties in candidate order), then the unranked ones."""
+    sort_key = _resolve_related_sort(related_sort)
+
+    def rank_value(candidate_id):
+        row = metrics[candidate_id]
+        if sort_key == 'newest':
+            return str(row.get('publication_date') or '')
+        return int(row.get('cited_by_count') or 0)
+
+    ranked = [cid for cid in unique_ids if cid in metrics]
+    unranked = [cid for cid in unique_ids if cid not in metrics]
+    ranked.sort(key=rank_value, reverse=True)
+    return (ranked + unranked)[:max_related]
+
+
+def _downstream_level(pool, parents, level, max_depth, max_related, related_sort, mailto, rate_limiter, stop_event, held):
+    """One downstream level: refresh → rank → detail, each phase after the one before.
+
+    Returns ``(records per parent, quota error or None)``. ``held`` maps normalised ids to
+    ``(row, has_links)`` for the rows this crawl already fetched.
+    """
+    links = level + 1 < max_depth
+
+    def details(ids, include_links, select=None):
+        def run():
+            return fetch_work_details_batch(
+                ids,
+                rate_limiter,
+                include_links=include_links,
+                mailto=mailto,
+                session=get_openalex_session(),
+                select=select,
+                stop_event=stop_event,
+                billable=True,
+                allow_redirects=False,
+            )
+        return run
+
+    def phase(ids, include_links, select=None):
+        batches = _id_batches(ids)
+        tasks = [(index, details(batch, include_links, select)) for index, batch in enumerate(batches)]
+        return batches, _run_crawl_requests(pool, tasks, stop_event)
+
+    candidates = [_extract_referenced_work_ids(parent) for parent in parents]
+    quota_error = None
+    detail_quota = False
+
+    # Refresh: parents without referenced_works, batched instead of one request each.
+    refresh_ids = list(dict.fromkeys(
+        norm
+        for parent, ids in zip(parents, candidates)
+        if not ids and parent.get('id')
+        for norm in [_normalize_candidate_id(parent.get('id'))]
+        if norm
+    ))
+    if refresh_ids:
+        _, outcomes = phase(refresh_ids, True)
+        refreshed = {}
+        for row in _crawl_rows(outcomes):
+            norm = _normalize_candidate_id(row.get('openalex_id'))
+            if norm:
+                refreshed.setdefault(norm, row)
+                held[norm] = (row, True)
+        quota_error = _crawl_failures(outcomes, 'refresh')
+        for index, parent in enumerate(parents):
+            if not candidates[index]:
+                row = refreshed.get(_normalize_candidate_id(parent.get('id')))
+                if row:
+                    candidates[index] = _extract_openalex_ids(row.get('referenced_works') or [])
+
+    candidates = [list(dict.fromkeys(ids)) for ids in candidates]
+    capped = bool(max_related and max_related > 0)
+    oversized = [capped and len(ids) > max_related for ids in candidates]
+
+    # Rank: the light request, only for parents with more candidates than max_related.
+    metrics = {}
+    rank_ids = list(dict.fromkeys(cid for ids, big in zip(candidates, oversized) if big for cid in ids))
+    if rank_ids and quota_error is None:
+        _, outcomes = phase(rank_ids, False, _CRAWL_RANK_SELECT)
+        for row in _crawl_rows(outcomes):
+            norm = _normalize_candidate_id(row.get('openalex_id'))
+            if norm:
+                metrics.setdefault(norm, row)
+        quota_error = _crawl_failures(outcomes, 'rank')
+    kept = [
+        _rank_kept_ids(ids, metrics, related_sort, max_related) if big else ids
+        for ids, big in zip(candidates, oversized)
+    ]
+
+    # Detail: full rows only for the kept ids this crawl does not hold with the fields needed.
+    # Ids whose detail batch hit the quota, or was never sent because of it, are kept as bare ids
+    # (as _details_after_quota does); an ordinary failed batch leaves its ids unadded.
+    bare_ids = set()
+    if quota_error is None:
+        detail_ids = list(dict.fromkeys(
+            cid for ids in kept for cid in ids
+            if cid not in held or (links and not held[cid][1])
+        ))
+        if detail_ids:
+            batches, outcomes = phase(detail_ids, links)
+            for row in _crawl_rows(outcomes):
+                norm = _normalize_candidate_id(row.get('openalex_id'))
+                if norm:
+                    held[norm] = (row, links)
+            quota_error = _crawl_failures(outcomes, 'detail')
+            detail_quota = quota_error is not None
+            if detail_quota:
+                for index, batch in enumerate(batches):
+                    ok, value = outcomes.get(index, (False, None))
+                    if value is None or isinstance(value, OpenAlexRateLimitExceeded):
+                        bare_ids.update(batch)
+
+    if quota_error is not None:
+        what = 'Expansion detail fetch stopped early' if detail_quota else 'Expansion stopped early'
+        print(f"[OpenAlex WARN] {what}: {quota_error}")
+
+    records = []
+    for ids in kept:
+        parent_records = []
+        for cid in ids:
+            entry = held.get(cid)
+            if entry:
+                parent_records.append((cid, entry[0]))
+            elif cid in bare_ids:
+                parent_records.append((cid, {'openalex_id': cid}))
+        records.append(parent_records)
+    return records, quota_error
+
+
+def _upstream_level(pool, parents, level, max_depth, max_related, related_sort, mailto, rate_limiter, stop_event):
+    """One upstream level: one citing list per parent; its rows are the details."""
+    links = level + 1 < max_depth
+
+    def citing(parent):
+        def run():
+            return _fetch_upstream_candidates(
+                parent,
+                rate_limiter=rate_limiter,
+                mailto=mailto,
+                max_related=max_related,
+                related_sort=related_sort,
+                with_rows=True,
+                include_links=links,
+                session=get_openalex_session(),
+                stop_event=stop_event,
+                billable=True,
+            )
+        return run
+
+    outcomes = _run_crawl_requests(pool, [(index, citing(parent)) for index, parent in enumerate(parents)], stop_event)
+    quota_error = _crawl_failures(outcomes, 'citing')
+    if quota_error is not None:
+        print(f"[OpenAlex WARN] Expansion stopped early: {quota_error}")
+
+    records = []
+    for index in range(len(parents)):
+        ok, value = outcomes.get(index, (False, None))
+        if ok:
+            ids, rows = value
+            by_id = _citing_metadata_from(rows)
+        elif isinstance(value, OpenAlexRateLimitExceeded):
+            ids = list(getattr(value, 'partial_candidate_ids', None) or [])
+            by_id = _citing_metadata(value)
+        else:
+            ids, by_id = [], {}
+        records.append([(cid, by_id[cid]) for cid in ids if cid in by_id])
+    return records, quota_error
+
+
 def _crawl_direction(
     base_items,
     max_depth,
@@ -399,87 +717,77 @@ def _crawl_direction(
     rate_limiter,
     related_sort=DEFAULT_RELATED_SORT,
 ):
+    """Expand ``base_items`` level by level (D9); see _downstream_level and _upstream_level.
+
+    After a level's requests its parents are applied in queue order, each parent's ids in kept
+    order; new items are appended to ``all_items`` and make the next level. OpenAlex quota stops
+    the crawl after the level it hit: what was fetched is kept.
+    """
     if max_depth <= 0 or not base_items:
         return {'added': 0, 'processed': 0, 'matched': 0, 'quota_exhausted': False}
 
-    queue = deque((item, 0) for item in base_items)
     local_seen = {_normalize_candidate_id(item.get('id')) for item in base_items if _normalize_candidate_id(item.get('id'))}
     processed = 0
     added = 0
     matched = 0
-    # OpenAlex quota ran out: what was fetched up to then is kept, and the crawl stops.
     quota_stop = False
-    known = {}
+    mailto = mailto or 'spott@wzb.eu'
+    stop_event = _new_stop_event()
+    held = {}
+    level_items = list(base_items)
+    level = 0
 
-    while queue:
-        current, level = queue.popleft()
-        processed += 1
-        if level >= max_depth:
-            continue
+    pool = ThreadPoolExecutor(max_workers=_CRAWL_IN_FLIGHT)
+    try:
         try:
-            downstream_ids, upstream_ids = _collect_candidate_ids(
-                current,
-                max_related=max_related,
-                rate_limiter=rate_limiter,
-                mailto=mailto,
-                direction=direction,
-                related_sort=related_sort,
-            )
-        except OpenAlexRateLimitExceeded as exc:
-            print(f"[OpenAlex WARN] Expansion stopped early: {exc}")
-            quota_stop = True
-            downstream_ids, upstream_ids = [], list(getattr(exc, 'partial_candidate_ids', None) or [])
-            known = _citing_metadata(exc)
-        candidate_ids = downstream_ids + upstream_ids
-        if not candidate_ids:
-            if quota_stop:
-                break
-            continue
+            while level_items:
+                processed += len(level_items)  # leaves past max_depth too: they make no request
+                if level >= max_depth:
+                    break
+                if direction == 'downstream':
+                    records, quota_error = _downstream_level(
+                        pool, level_items, level, max_depth, max_related, related_sort, mailto, rate_limiter, stop_event, held,
+                    )
+                elif direction == 'upstream':
+                    records, quota_error = _upstream_level(
+                        pool, level_items, level, max_depth, max_related, related_sort, mailto, rate_limiter, stop_event,
+                    )
+                else:
+                    break
 
-        candidate_norms = {_normalize_candidate_id(item_id) for item_id in candidate_ids if _normalize_candidate_id(item_id)}
-
-        try:
-            ref_details = fetch_referenced_work_details(
-                candidate_ids,
-                rate_limiter,
-                mailto=mailto or 'spott@wzb.eu',
-                include_links=(level + 1 < max_depth),
-                raise_on_quota=True,
-            )
-        except OpenAlexRateLimitExceeded as exc:
-            print(f"[OpenAlex WARN] Expansion detail fetch stopped early: {exc}")
-            quota_stop = True
-            ref_details = _details_after_quota(exc, candidate_ids, known)
-
-        resolved = set()
-        resolved_items = []
-        for ref in ref_details:
-            item = _to_openalex_like(ref)
-            if not item:
-                continue
-            resolved_items.append(item)
-            item_id = item.get('id')
-            norm = _normalize_candidate_id(item_id)
-            if norm:
-                resolved.add(norm)
-
-        matched += len(candidate_norms & resolved)
-
-        for item in resolved_items:
-            if not item:
-                continue
-            key = item.get('id')
-            norm = _normalize_candidate_id(key)
-            if not norm or norm in local_seen:
-                continue
-            local_seen.add(norm)
-            if norm not in global_ids:
-                global_ids.add(norm)
-                all_items.append(item)
-            queue.append((item, level + 1))
-            added += 1
-        if quota_stop:
-            break
+                next_items = []
+                for parent_records in records:
+                    resolved = []
+                    matched_norms = set()
+                    for _candidate, record in parent_records:
+                        item = _to_openalex_like(record)
+                        norm = _normalize_candidate_id(item.get('id')) if item else None
+                        if not norm or norm in matched_norms:
+                            continue
+                        matched_norms.add(norm)
+                        resolved.append((norm, item))
+                    matched += len(matched_norms)
+                    for norm, item in resolved:
+                        if norm in local_seen:
+                            continue
+                        local_seen.add(norm)
+                        if norm not in global_ids:
+                            global_ids.add(norm)
+                            all_items.append(item)
+                        next_items.append(item)
+                        added += 1
+                if quota_error is not None:
+                    quota_stop = True
+                    break
+                level_items = next_items
+                level += 1
+        finally:
+            # Every exit (normal, an error, SIGTERM's SystemExit mid-unwind) wakes the workers
+            # waiting in the limiter or a backoff before the shutdown waits for them.
+            stop_event.set()
+    finally:
+        stop_event.set()  # again: a SIGTERM may have cut the set above short
+        pool.shutdown(wait=True, cancel_futures=True)
 
     return {
         'added': added,
@@ -842,6 +1150,7 @@ def main():
             _emit({'event': 'progress', 'fetched': state['fetched'], 'expected': state['expected']})
 
         def on_sigterm(signum, frame):
+            _TERMINATING.set()  # lock-free: no expansion request is admitted after the cancel
             db.finish_search_run(run_id, 'cancelled')
             db.close_connection()
             sys.exit(0)

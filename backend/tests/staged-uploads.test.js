@@ -170,7 +170,7 @@ process.exit(1)
     const bobImport = await importSeed('bob', { filename: seed, kind: 'json', corpusId: ids.b })
     expect([bobImport.status, bobImport.body]).toEqual([404, { error: IMPORT_MISSING }])
     const bobExtract = await extract('bob', pdf, { corpusId: ids.b })
-    expect([bobExtract.status, bobExtract.body]).toEqual([404, { error: EXTRACT_MISSING }])
+    expect([bobExtract.status, bobExtract.body]).toEqual([404, { error: EXTRACT_MISSING, boot_id: expect.any(String) }])
     expect(corpusArgs()).toEqual([])
     // The 404 does not tell bob; the log tells the operator, once per refusal.
     const refusals = warnSpy.mock.calls.filter(([tag]) => String(tag).endsWith('staged upload not owned:'))
@@ -243,7 +243,7 @@ process.exit(1)
       const extracted = await extract('alice', pdf)
       expect(extracted.status).toBe(500)
       expect(extracted.headers['content-type']).toMatch(/application\/json/)
-      expect(extracted.body).toEqual({ error: 'Failed to start bibliography extraction' })
+      expect(extracted.body).toEqual({ error: 'Failed to start bibliography extraction', boot_id: expect.any(String) })
       expect(corpusArgs()).toEqual([])
     } finally {
       if (exists) db.exec('ALTER TABLE staged_uploads_x RENAME TO staged_uploads')
@@ -256,6 +256,63 @@ process.exit(1)
     expect(seed).toMatch(/^[0-9a-f-]+-seed\.json$/)
     expect(seed.slice(0, 36)).toMatch(UUID)
     expect(seed[36]).toBe('-')
+  })
+
+  // FE-72, spec D6: multer hands busboy's latin1 reading of a plain
+  // filename="…" parameter; the stored name is the UTF-8 the browser sent.
+  const PDF = '%PDF-1.4\n%%EOF\n'
+  const rawUpload = (who, dispositionTail) => {
+    const boundary = 'dt-fe72-boundary'
+    const body = Buffer.concat([
+      Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; `, 'latin1'),
+      dispositionTail,
+      Buffer.from(`\r\nContent-Type: application/pdf\r\n\r\n${PDF}\r\n--${boundary}--\r\n`, 'latin1'),
+    ])
+    return request(app)
+      .post('/api/process_pdf')
+      .set(as(who))
+      .set('Content-Type', `multipart/form-data; boundary=${boundary}`)
+      .send(body)
+  }
+  const rawName = (bytes) => Buffer.concat([Buffer.from('filename="', 'latin1'), bytes, Buffer.from('"', 'latin1')])
+  const storedRest = async (res) => {
+    expect(res.status).toBe(200)
+    const name = res.body.filename
+    expect(name.slice(0, 36)).toMatch(UUID)
+    expect(fs.existsSync(path.join(tmpDir, 'uploads', name))).toBe(true)
+    const row = withDb((db) => db.prepare('SELECT filename FROM staged_uploads WHERE filename = ?').get(name))
+    expect(row?.filename).toBe(name)
+    return name.slice(36)
+  }
+
+  test('a UTF-8 name is stored decoded: on disk, in staged_uploads and in the reply', async () => {
+    const res = await request(app).post('/api/process_pdf').set(as('alice')).attach('file', Buffer.from(PDF), 'Müller Ü.pdf')
+    expect(await storedRest(res)).toBe('-Müller Ü.pdf')
+    const row = withDb((db) => db.prepare('SELECT user_id FROM staged_uploads WHERE filename = ?').get(res.body.filename))
+    expect(row?.user_id).toBe(ids.alice)
+  })
+
+  test('filename* (RFC 5987) names, raw latin1 bytes, U+FFFD, a BOM and separators', async () => {
+    expect(await storedRest(await rawUpload('alice', Buffer.from("filename*=UTF-8''%E2%82%AC.pdf", 'latin1')))).toBe('-€.pdf')
+    // 0xFC alone is not valid UTF-8: kept as busboy decoded it.
+    expect(await storedRest(await rawUpload('alice', rawName(Buffer.from([0x6d, 0xfc, 0x2e, 0x70, 0x64, 0x66]))))).toBe('-mü.pdf')
+    expect(await storedRest(await rawUpload('alice', rawName(Buffer.from('a�b.pdf', 'utf8'))))).toBe('-a�b.pdf')
+    const bom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('Ü.pdf', 'utf8')])
+    expect(await storedRest(await rawUpload('alice', rawName(bom)))).toBe('-﻿Ü.pdf')
+    expect(await storedRest(await rawUpload('alice', rawName(Buffer.from('a/..\\Ü.pdf', 'utf8'))))).toBe('-Ü.pdf')
+  })
+
+  test('the import and the extraction of a UTF-8 name pass the ownership check', async () => {
+    const seed = await upload('alice', 'Quellen Ö.json', '[]')
+    expect(seed.slice(36)).toBe('-Quellen Ö.json')
+    expect((await importSeed('alice', { filename: seed, kind: 'json', corpusId: ids.a })).status).toBe(200)
+    const pdf = await upload('alice', 'Müller Ü.pdf', PDF)
+    expect(pdf.slice(36)).toBe('-Müller Ü.pdf')
+    const res = await extract('alice', pdf, { corpusId: ids.a })
+    expect(res.status).toBe(202)
+    expect(lines.some((l) => l.includes(`[file=${pdf}]`) && l.includes('started'))).toBe(true)
+    const bobRes = await extract('bob', pdf, { corpusId: ids.a })
+    expect([bobRes.status, bobRes.body]).toEqual([404, { error: EXTRACT_MISSING, boot_id: expect.any(String) }])
   })
 
   test('a long original name is cut to 150 UTF-8 bytes, keeping its extension and whole characters', async () => {

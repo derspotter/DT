@@ -7,6 +7,7 @@ import pprint
 import re
 import sqlite3
 import subprocess
+import threading
 import time
 import traceback
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -71,6 +72,10 @@ except Exception:  # pragma: no cover
     aiplatform = None
 
 from dl_lit.llm_provider import get_client
+
+# One eduVPN status check and connect at a time, across threads and enhancers: parallel raw
+# fallbacks (worker enrich pool, D10) run the connect command at most once per cache expiry.
+_VPN_STATUS_LOCK = threading.Lock()
 
 
 class BibliographyEnhancer:
@@ -431,10 +436,16 @@ class BibliographyEnhancer:
         if not self.vpn_enforce_eduvpn:
             return True
 
-        now = time.monotonic()
-        if not force_refresh and now < self._vpn_status_cache_until:
+        if not force_refresh and time.monotonic() < self._vpn_status_cache_until:
             return self._vpn_status_cache_value
+        with _VPN_STATUS_LOCK:
+            # A thread that waited here finds the cache the lock holder just filled.
+            if not force_refresh and time.monotonic() < self._vpn_status_cache_until:
+                return self._vpn_status_cache_value
+            return self._check_eduvpn_connected()
 
+    def _check_eduvpn_connected(self) -> bool:
+        """Run the status check (and the connect command when disconnected); fill the cache. Under _VPN_STATUS_LOCK."""
         if not self.vpn_status_cmd:
             if not self._vpn_warned_missing_status_cmd:
                 print("[DL] WARNING: Cannot verify eduVPN status because RAG_FEEDER_VPN_STATUS_CMD is not set.")
@@ -455,7 +466,8 @@ class BibliographyEnhancer:
                 connected = self._status_output_indicates_connected(output, ok)
 
         self._vpn_status_cache_value = connected
-        self._vpn_status_cache_until = now + self.vpn_status_cache_ttl_seconds
+        # Stamped after the check: a slow connect does not leave an already expired entry.
+        self._vpn_status_cache_until = time.monotonic() + self.vpn_status_cache_ttl_seconds
         return connected
 
     def _request_get(self, url: str, *, source: str | None = None, allow_vpn_fallback: bool = False, **kwargs) -> tuple[requests.Response, str]:

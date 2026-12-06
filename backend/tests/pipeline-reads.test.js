@@ -18,6 +18,21 @@ beforeEach(() => {
 })
 afterEach(() => db.close())
 
+// Hot statements are cached per connection (cachedStatement), so a re-run is
+// seen by wrapping statement execution, not db.prepare. Calls onRun(sql) for
+// every .get/.all of a statement of `target`; returns the restore function.
+function onStatementRun(target, onRun) {
+  const proto = Object.getPrototypeOf(target.prepare('SELECT 1'))
+  const originals = { get: proto.get, all: proto.all }
+  for (const method of ['get', 'all']) {
+    proto[method] = function (...args) {
+      if (this.database === target) onRun(this.source)
+      return originals[method].apply(this, args)
+    }
+  }
+  return () => Object.assign(proto, originals)
+}
+
 function addWork(id, corpusId, meta, dl, extra = {}) {
   db.prepare('INSERT INTO works (id, title, metadata_status, download_status, download_attempt_count, downloaded_at, metadata_lease_expires_at, download_lease_expires_at) VALUES (?,?,?,?,?,?,?,?)')
     .run(id, `Work ${id}`, meta, dl, extra.attempts ?? 0, extra.at ?? null, extra.metaLease ?? null, extra.dlLease ?? null)
@@ -105,11 +120,9 @@ test('workStatus buckets like STATUS_SQL, including padded/odd-case values', () 
 test('the memo is per corpus, hits while nothing changed and misses right after a same-connection write', () => {
   seedStats()
   const grouped = []
-  const original = db.prepare.bind(db)
-  db.prepare = (sql) => {
+  const restore = onStatementRun(db, (sql) => {
     if (sql.includes('GROUP BY 1, 2')) grouped.push(sql)
-    return original(sql)
-  }
+  })
   expect(readIngestStats(db, 1).raw_pending).toBe(2)
   expect(readIngestStats(db, 1).raw_pending).toBe(2)
   expect(grouped).toHaveLength(1)
@@ -120,7 +133,8 @@ test('the memo is per corpus, hits while nothing changed and misses right after 
   expect(readIngestStats(db, 1).raw_pending).toBe(3)
   db.prepare("DELETE FROM corpus_works WHERE work_id = 9").run()
   expect(readIngestStats(db, 1).raw_pending).toBe(2)
-  db.prepare = original
+  expect(grouped).toHaveLength(4)
+  restore()
 })
 
 test('the memo expires after 1 s even without writes (lease expiry changes the live counts)', () => {
@@ -156,15 +170,13 @@ test('the memo misses as soon as another connection commits', () => {
   }
 })
 
-// Records every grouped state-count statement prepared on `target`.
+// Records every grouped state-count statement run on `target`.
 function recordGrouped(target) {
   const grouped = []
-  const original = target.prepare.bind(target)
-  target.prepare = (sql) => {
+  const restore = onStatementRun(target, (sql) => {
     if (sql.includes('GROUP BY 1, 2')) grouped.push(sql)
-    return original(sql)
-  }
-  return { grouped, restore: () => { target.prepare = original } }
+  })
+  return { grouped, restore }
 }
 
 test('small corpora count through a corpus_works JOIN, large ones through EXISTS, with identical rows', () => {
@@ -199,11 +211,9 @@ test('corpusIsSmall classifies by a bounded count and is memoised until a write'
   expect(corpusIsSmall(db, 1, 7)).toBe(true)
   expect(corpusIsSmall(db, 999, 0)).toBe(true)
   const seen = []
-  const original = db.prepare.bind(db)
-  db.prepare = (sql) => {
+  const restore = onStatementRun(db, (sql) => {
     if (sql.includes('LIMIT ?)')) seen.push(sql)
-    return original(sql)
-  }
+  })
   try {
     expect(corpusIsSmall(db, 1, 6)).toBe(false)
     expect(seen).toHaveLength(0)
@@ -211,7 +221,7 @@ test('corpusIsSmall classifies by a bounded count and is memoised until a write'
     expect(corpusIsSmall(db, 1, 6)).toBe(true)
     expect(seen).toHaveLength(1)
   } finally {
-    db.prepare = original
+    restore()
   }
 })
 
@@ -352,15 +362,14 @@ test('ingest runs without the ingest tables returns an empty list', () => {
 test('listDownloads reads count and page inside one transaction', () => {
   seedStats()
   const seen = []
-  const original = db.prepare.bind(db)
-  db.prepare = (sql) => {
-    seen.push(db.inTransaction)
-    return original(sql)
-  }
+  const restore = onStatementRun(db, (sql) => {
+    if (sql.includes('FROM works w')) seen.push(db.inTransaction)
+  })
+  listDownloads(db, { corpusId: 1 })
   const result = listDownloads(db, { corpusId: 1 })
-  db.prepare = original
+  restore()
   expect(result.total).toBe(result.items.length)
-  expect(seen.length).toBeGreaterThan(1)
+  expect(seen.length).toBe(4)
   expect(seen.every(Boolean)).toBe(true)
   expect(db.inTransaction).toBe(false)
 })

@@ -15,8 +15,8 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import nodemailer from 'nodemailer';
 import { bucketCounts, listDownloads, listIngestRuns, readIngestStats, readWorkStateCounts, workStatus } from './pipelineReads.js';
-import { listCorpus, corpusStageStatuses } from './corpusList.js';
-import { tableExists, listTableColumns, parseJson } from './dbHelpers.js';
+import { listCorpus, corpusStageStatuses, ensureWorkSortKeys } from './corpusList.js';
+import { cachedStatement, tableExists, listTableColumns, parseJson } from './dbHelpers.js';
 import { normalizeDoi, normalizeOpenAlexId } from './identifiers.js';
 import { createPythonRunner } from './pythonProcess.js';
 import { createTicketStore } from './downloadTickets.js';
@@ -139,6 +139,102 @@ function clampUtf8Name(name, maxBytes) {
   // path check refuses '..', so trailing dots and spaces go.
   stem = stem.replace(/[.\s]+$/u, '');
   return (stem + ext) || 'upload';
+}
+
+// multer 2.0.2 does not pass busboy's defParamCharset, so a plain
+// filename="…" parameter arrives as busboy's latin1 reading of the UTF-8 bytes
+// the browser sent. Re-decode those bytes as UTF-8 when they are valid UTF-8.
+// A name with any char above U+00FF came from filename* and is already decoded.
+// A name made only of chars up to U+00FF cannot be told apart from an
+// extended one, so a filename* name like 'MÃ¼ller.pdf' becomes 'Müller.pdf'
+// (accepted, spec D6). ignoreBOM keeps a leading U+FEFF.
+export function recoverUtf8Name(value) {
+  const text = String(value ?? '');
+  if (/[^\u0000-\u00ff]/u.test(text)) return text;
+  const bytes = Buffer.from(text, 'latin1');
+  if (!bytes.some((byte) => byte >= 0x80)) return text;
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return text;
+  }
+}
+
+// True when every existing component of target below root is a real
+// directory (lstat, no symlinks) and the deepest existing one resolves
+// strictly inside root (never root itself). Missing trailing components are
+// fine: the extraction creates them. Any error answers false.
+function checkArtifactPath(root, target) {
+  try {
+    const rootReal = fs.realpathSync(root);
+    const rel = path.relative(root, target);
+    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
+    let current = root;
+    let deepest = root;
+    for (const part of rel.split(path.sep)) {
+      current = path.join(current, part);
+      let stat;
+      try {
+        stat = fs.lstatSync(current);
+      } catch (error) {
+        if (error?.code === 'ENOENT') break;
+        throw error;
+      }
+      if (!stat.isDirectory()) return false;
+      deepest = current;
+    }
+    return fs.realpathSync(deepest).startsWith(`${rootReal}${path.sep}`);
+  } catch (error) {
+    console.error(`[artifact-path] check failed for ${target}: ${error?.code ?? 'no code'} ${error?.message ?? error}`);
+    return false;
+  }
+}
+
+// BIB_OUTPUT_DIR/corpora, created on first use (start-up creates only
+// BIB_OUTPUT_DIR); true only when it is a real directory, not a symlink.
+function ensureCorporaDir() {
+  const dir = path.join(BIB_OUTPUT_DIR, 'corpora');
+  try {
+    fs.mkdirSync(dir);
+  } catch (error) {
+    if (error?.code !== 'EEXIST') {
+      console.error(`[artifact-path] mkdir ${dir} failed: ${error?.code ?? 'no code'} ${error?.message ?? error}`);
+      return false;
+    }
+  }
+  try {
+    return fs.lstatSync(dir).isDirectory();
+  } catch (error) {
+    console.error(`[artifact-path] lstat ${dir} failed: ${error?.code ?? 'no code'} ${error?.message ?? error}`);
+    return false;
+  }
+}
+
+// True when the scraper would find an input in dir: the rule of
+// _list_input_pdfs (APIscraper_v2.py) for a lowercase-.pdf, non-hidden
+// regular file, walking non-hidden subdirectories and never a symlink
+// (Dirent types come from lstat). Reuse selection uses it, so a directory
+// the scraper would skip never wins.
+function hasScraperInputPdf(dir) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code !== 'ENOENT') console.error(`[artifact-path] readdir ${dir} failed: ${error?.code ?? 'no code'} ${error?.message ?? error}`);
+    return false;
+  }
+  const visible = entries.filter((entry) => !entry.name.startsWith('.'));
+  if (visible.some((entry) => entry.isFile() && entry.name.endsWith('.pdf'))) return true;
+  return visible.some((entry) => entry.isDirectory() && hasScraperInputPdf(path.join(dir, entry.name)));
+}
+
+// A sidecar is read only when it is a regular file, never through a symlink.
+function isRegularFile(filePath) {
+  try {
+    return fs.lstatSync(filePath).isFile();
+  } catch {
+    return false;
+  }
 }
 const GET_BIB_PAGES_SCRIPT = path.join(DL_LIT_CODE_DIR, 'get_bib_pages.py');
 const API_SCRAPER_SCRIPT = path.join(DL_LIT_CODE_DIR, 'APIscraper_v2.py');
@@ -1032,6 +1128,9 @@ export function ensureAuthSchema(db) {
   ensureColumn(db, 'works', 'download_lease_expires_at', 'INTEGER');
   db.exec(`CREATE INDEX IF NOT EXISTS idx_works_state ON works(download_status, metadata_status, metadata_lease_expires_at, download_lease_expires_at);`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_works_year_id ON works(year, id);`);
+  // The corpus list's precomputed sort/search keys and their invalidation
+  // triggers; index.js starts the background refresh that fills them.
+  ensureWorkSortKeys(db);
   // The graph node lookup's identifier indexes, same DDL as WORKS_INDEXES in
   // db_manager.py (no-ops on a Python-initialised database). On a Node-only
   // database with duplicate identifiers the unique index cannot be built: boot
@@ -1290,8 +1389,7 @@ function listCorporaForUser(db, userId) {
 
 function getCorpusRoleForUser(db, userId, corpusId) {
   if (!userId || !corpusId) return null;
-  return db
-    .prepare('SELECT role FROM user_corpora WHERE user_id = ? AND corpus_id = ?')
+  return cachedStatement(db, 'SELECT role FROM user_corpora WHERE user_id = ? AND corpus_id = ?')
     .get(userId, corpusId)?.role;
 }
 
@@ -1310,7 +1408,7 @@ export function resolveCorpusRole(db, user, corpusId, authConfig = resolveAuthCo
   const id = normalizeCorpusId(corpusId);
   if (!user || !id) return null;
   if (isAdminUser(user, authConfig)) {
-    return db.prepare('SELECT 1 FROM corpora WHERE id = ?').get(id) ? 'admin' : null;
+    return cachedStatement(db, 'SELECT 1 FROM corpora WHERE id = ?').get(id) ? 'admin' : null;
   }
   return getCorpusRoleForUser(db, user.id, id) || null;
 }
@@ -1321,11 +1419,12 @@ export function resolveCorpusRole(db, user, corpusId, authConfig = resolveAuthCo
 export function ensureLastCorpus(db, user, authConfig = resolveAuthConfig()) {
   const stored = user?.last_corpus_id || null;
   if (stored && resolveCorpusRole(db, user, stored, authConfig)) return stored;
-  const next = db
-    .prepare('SELECT corpus_id FROM user_corpora WHERE user_id = ? ORDER BY created_at DESC, corpus_id DESC LIMIT 1')
-    .get(user.id)?.corpus_id || null;
+  const next = cachedStatement(
+    db,
+    'SELECT corpus_id FROM user_corpora WHERE user_id = ? ORDER BY created_at DESC, corpus_id DESC LIMIT 1'
+  ).get(user.id)?.corpus_id || null;
   if (next !== stored) {
-    db.prepare('UPDATE users SET last_corpus_id = ? WHERE id = ?').run(next, user.id);
+    cachedStatement(db, 'UPDATE users SET last_corpus_id = ? WHERE id = ?').run(next, user.id);
   }
   return next;
 }
@@ -1507,8 +1606,8 @@ function mapScraperArtifactRow(row) {
   };
 }
 
-// With targetId only that target is stat'ed and counted (the browse passes its own).
-async function listKantroposCorporaOverview(db, { targetId } = {}) {
+// target id -> assigned corpora, one synchronous read.
+function readKantroposAssignmentsByTarget(db) {
   const assignmentRows = tableExists(db, 'corpus_kantropos_assignments')
     ? db
         .prepare(
@@ -1523,7 +1622,7 @@ async function listKantroposCorporaOverview(db, { targetId } = {}) {
         .all()
     : [];
 
-  const assignmentsByTarget = assignmentRows.reduce((map, row) => {
+  return assignmentRows.reduce((map, row) => {
     const key = String(row.target_id || '').trim();
     if (!key) return map;
     const next = map.get(key) || [];
@@ -1538,30 +1637,25 @@ async function listKantroposCorporaOverview(db, { targetId } = {}) {
     map.set(key, next);
     return map;
   }, new Map());
+}
 
+// With targetId only that target is stat'ed and counted (the browse passes its
+// own, with the assignments read in its snapshot). Filesystem probes are async.
+async function listKantroposCorporaOverview(db, { targetId, assignmentsByTarget = readKantroposAssignmentsByTarget(db) } = {}) {
   const targets =
     targetId === undefined || targetId === null
       ? KANTROPOS_TARGETS
       : KANTROPOS_TARGETS.filter((target) => String(target.id) === String(targetId));
   return Promise.all(targets.map(async (target) => {
     const targetPath = String(target.path || '').trim();
-    const directoryExists = Boolean(targetPath) && fs.existsSync(targetPath);
+    const statOrNull = (filePath) => (filePath ? boundedStat(filePath) : Promise.resolve(null));
     const metadataBibPath = targetPath ? path.join(targetPath, 'metadata.bib') : '';
-    const metadataBibExists = Boolean(metadataBibPath) && fs.existsSync(metadataBibPath);
-    let metadataBibSize = null;
-    let metadataBibModifiedAt = '';
-    let metadataBibStats = null;
-    if (metadataBibExists) {
-      try {
-        const stats = fs.statSync(metadataBibPath);
-        metadataBibStats = stats;
-        metadataBibSize = Number(stats.size || 0);
-        metadataBibModifiedAt = stats.mtime?.toISOString?.() || '';
-      } catch {
-        metadataBibSize = null;
-        metadataBibModifiedAt = '';
-      }
-    }
+    // existsSync semantics: any entry that stats counts as existing.
+    const [directoryStats, metadataBibStats] = await Promise.all([statOrNull(targetPath), statOrNull(metadataBibPath)]);
+    const directoryExists = Boolean(directoryStats);
+    const metadataBibExists = Boolean(metadataBibStats);
+    const metadataBibSize = metadataBibStats ? Number(metadataBibStats.size || 0) : null;
+    const metadataBibModifiedAt = metadataBibStats?.mtime?.toISOString?.() || '';
     const assignments = assignmentsByTarget.get(String(target.id)) || [];
     return {
       ...target,
@@ -1785,20 +1879,21 @@ function listImportedKantroposWorkItems(db, target, limit = null) {
   return rows.map((row) => mapWorkRowToBrowserItem(row));
 }
 
-// Two passes in one read transaction, so a worker commit in between cannot make
+// Two passes in one read transaction (a savepoint inside the browse's
+// snapshot transaction), so a worker commit in between cannot make
 // the summary and the page disagree. Pass 1 reads only ids, paths and corpora of
 // every downloaded work of the assigned corpora and counts them; pass 2 reads the
-// full rows of the first pendingLimit pending works. The file probes run after
-// the transaction, once per distinct work.
-function listPendingKantroposWorkItems(db, targetId, importedWorkIdSet, pendingLimit) {
+// full rows of the first pendingLimit pending works. Synchronous; the file
+// probes run later, in probePendingKantroposWorkItems.
+function readPendingKantroposWorkRows(db, targetId, importedWorkIdSet, pendingLimit) {
   const pendingCountByCorpus = new Map();
   const downloadedCountByCorpus = new Map();
-  if (!tableExists(db, 'corpus_kantropos_assignments')) {
-    return { items: [], totalCount: 0, missingFileCount: 0, pendingCountByCorpus, downloadedCountByCorpus };
-  }
-  const target = String(targetId || '');
   // work id -> file_path, in page order.
   const pendingFiles = new Map();
+  if (!tableExists(db, 'corpus_kantropos_assignments')) {
+    return { pendingFiles, pageRows: [], pendingCountByCorpus, downloadedCountByCorpus };
+  }
+  const target = String(targetId || '');
   const pageRows = db.transaction(() => {
     const rows = db
       .prepare(
@@ -1840,15 +1935,22 @@ function listPendingKantroposWorkItems(db, targetId, importedWorkIdSet, pendingL
       )
       .all(target, JSON.stringify(pageIds));
   })();
+  return { pendingFiles, pageRows, pendingCountByCorpus, downloadedCountByCorpus };
+}
 
+// The pending items of a read, after the read transaction: each distinct work's
+// file is probed asynchronously (shared, capped and cached by probeUpstreamFile).
+async function probePendingKantroposWorkItems({ pendingFiles, pageRows, pendingCountByCorpus, downloadedCountByCorpus }, importedWorkIdSet) {
   // upstream_update.py skips works whose PDF is not physically present, so a
   // status-only count promises more than actually reaches the RAG (spec 24).
   // Flag rather than hide them: they stay visible and in the graph, but do
   // not count towards the "N pending" promise.
   const missingFileWorkIds = new Set();
-  for (const [workId, filePath] of pendingFiles) {
-    if (!upstreamFileIsPresent(filePath)) missingFileWorkIds.add(workId);
-  }
+  await Promise.all(
+    [...pendingFiles].map(async ([workId, filePath]) => {
+      if (!(await probeUpstreamFile(filePath))) missingFileWorkIds.add(workId);
+    })
+  );
 
   const itemsByWorkId = new Map();
   for (const row of pageRows) {
@@ -1893,14 +1995,69 @@ function listPendingKantroposWorkItems(db, targetId, importedWorkIdSet, pendingL
   };
 }
 
-function upstreamFileIsPresent(filePath) {
-  const raw = String(filePath || '').trim();
-  if (!raw) return false;
+// Upstream file presence for the Kantropos browse (D5): stat(...).isFile(); a
+// directory or any error counts as missing. Probes of one stored path share a single
+// in-flight stat, at most maxInFlight stats run at once across all requests,
+// and results are cached for ttlMs, at most maxEntries of them (oldest
+// inserted evicted first). A file that appears or disappears shows up to ttlMs
+// late.
+const UPSTREAM_PROBE_DEFAULTS = { ttlMs: 60_000, maxEntries: 100_000, maxInFlight: 16, now: () => Date.now() };
+
+function newUpstreamProbeState(options) {
+  return { ...options, cache: new Map(), inFlight: new Map(), active: 0, waiting: [] };
+}
+
+let upstreamProbe = newUpstreamProbeState(UPSTREAM_PROBE_DEFAULTS);
+
+// Test hook: replaces the bounds and clock and resets every probe state.
+// Returns read-only views of the new state.
+export function configureUpstreamFileProbe(options = {}) {
+  const state = newUpstreamProbeState({ ...UPSTREAM_PROBE_DEFAULTS, ...options });
+  upstreamProbe = state;
+  return { cacheSize: () => state.cache.size, outstanding: () => state.active };
+}
+
+// fs.promises.stat under the global cap shared by every Kantropos browse stat
+// (PDF probes, target directory, metadata.bib); null on any error. A freed
+// slot passes straight to the next waiter, so a newcomer cannot slip in
+// between and exceed the cap.
+async function boundedStat(filePath) {
+  const state = upstreamProbe;
+  if (state.active < state.maxInFlight) state.active += 1;
+  else await new Promise((resolve) => state.waiting.push(resolve));
   try {
-    return fs.statSync(raw, { throwIfNoEntry: false })?.isFile() === true;
+    return await fs.promises.stat(filePath);
   } catch {
-    return false;
+    return null;
+  } finally {
+    const next = state.waiting.shift();
+    if (next) next();
+    else state.active -= 1;
   }
+}
+
+export function probeUpstreamFile(filePath) {
+  // Keyed and stat'ed by the stored (trimmed) path as is: no normalization, so
+  // presence is decided exactly as a direct stat of that path decides it.
+  const key = String(filePath || '').trim();
+  if (!key) return Promise.resolve(false);
+  const state = upstreamProbe;
+  const hit = state.cache.get(key);
+  if (hit) {
+    if (state.now() - hit.at < state.ttlMs) return Promise.resolve(hit.present);
+    state.cache.delete(key);
+  }
+  const pending = state.inFlight.get(key);
+  if (pending) return pending;
+  const probe = boundedStat(key).then((stats) => {
+    const present = stats?.isFile() === true;
+    state.inFlight.delete(key);
+    state.cache.set(key, { present, at: state.now() });
+    while (state.cache.size > state.maxEntries) state.cache.delete(state.cache.keys().next().value);
+    return present;
+  });
+  state.inFlight.set(key, probe);
+  return probe;
 }
 
 async function buildKantroposBrowsePayload(db, targetId, options = {}) {
@@ -1910,11 +2067,26 @@ async function buildKantroposBrowsePayload(db, targetId, options = {}) {
   const currentLimit = Math.max(1, Math.min(500, coerceInt(options.currentLimit, 120) || 120));
   const pendingLimit = Math.max(1, Math.min(500, coerceInt(options.pendingLimit, 120) || 120));
 
-  const assignedCorpora = listAssignedCorporaForKantroposTarget(db, targetId);
-  const currentItemsCount = listImportedKantroposWorkItemCount(db, target);
-  const importedWorkIdSet = listImportedKantroposWorkIdSet(db, target);
-  const currentItems = listImportedKantroposWorkItems(db, target, currentLimit);
-  const pending = listPendingKantroposWorkItems(db, targetId, importedWorkIdSet, pendingLimit);
+  // Every DB read of the payload but the graph edges, in one read transaction
+  // before the first await: an assignment change while the probes run cannot
+  // make the top-level corpora and target.assigned_corpora disagree.
+  const snapshot = db.transaction(() => {
+    const importedWorkIdSet = listImportedKantroposWorkIdSet(db, target);
+    return {
+      assignedCorpora: listAssignedCorporaForKantroposTarget(db, targetId),
+      currentItemsCount: listImportedKantroposWorkItemCount(db, target),
+      importedWorkIdSet,
+      currentItems: listImportedKantroposWorkItems(db, target, currentLimit),
+      pendingRead: readPendingKantroposWorkRows(db, targetId, importedWorkIdSet, pendingLimit),
+      assignmentsByTarget: readKantroposAssignmentsByTarget(db),
+    };
+  })();
+  const { assignedCorpora, currentItemsCount, importedWorkIdSet, currentItems, assignmentsByTarget } = snapshot;
+  // Stats and counts only this target's metadata.bib, alongside the PDF probes.
+  const [pending, overviews] = await Promise.all([
+    probePendingKantroposWorkItems(snapshot.pendingRead, importedWorkIdSet),
+    listKantroposCorporaOverview(db, { targetId, assignmentsByTarget }),
+  ]);
   const pendingMissingFileCount = pending.missingFileCount;
   // "N pending" promises what will actually reach the RAG, so it excludes works
   // whose PDF is gone; those are reported separately (spec line 24).
@@ -1932,8 +2104,7 @@ async function buildKantroposBrowsePayload(db, targetId, options = {}) {
     ])
   );
 
-  // Stats and counts only this target's metadata.bib, after the read transaction.
-  const overview = (await listKantroposCorporaOverview(db, { targetId })).find((entry) => String(entry.id) === String(targetId)) || null;
+  const overview = overviews.find((entry) => String(entry.id) === String(targetId)) || null;
 
   return {
     source: 'api',
@@ -1989,8 +2160,7 @@ function getCorpusKantroposAssignment(db, corpusId) {
 }
 
 export function getUserById(db, userId) {
-  return db
-    .prepare('SELECT id, username, email, account_status, last_corpus_id FROM users WHERE id = ?')
+  return cachedStatement(db, 'SELECT id, username, email, account_status, last_corpus_id FROM users WHERE id = ?')
     .get(userId);
 }
 
@@ -2834,8 +3004,40 @@ function spentTokenError() {
   return error;
 }
 
-export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimiter } = {}) {
+// Extraction attempts (FE-73, spec D8): an opaque client id per Extract click.
+const EXTRACTION_ATTEMPT_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+
+export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimiter, extractionAttempts = {} } = {}) {
   const app = express();
+  // One id per process: replies carry it, so a client can tell a restart
+  // (which empties the attempt map and ends running extractions).
+  const bootId = crypto.randomUUID();
+  // userId:attemptId -> { corpusId, filename, state, at, endedAt }. A terminal
+  // entry is kept for the replay window; only expired terminal entries are
+  // evicted, and a map full of live ones answers 429 before enqueue.
+  // `perUser` bounds one user's live entries (active or unexpired
+  // terminal), so one user cannot fill the global cap for everyone.
+  const {
+    cap: attemptCap = 1000,
+    perUser: attemptPerUser = 20,
+    replayWindowMs: attemptReplayWindowMs = 3_600_000,
+    now: attemptNow = Date.now,
+  } = extractionAttempts;
+  const attempts = new Map();
+  const attemptUserPrefix = (user) => `${user?.id ?? ''}:`;
+  const attemptKey = (user, attemptId) => `${attemptUserPrefix(user)}${attemptId}`;
+  const userAttemptCount = (user) => {
+    const prefix = attemptUserPrefix(user);
+    let count = 0;
+    for (const key of attempts.keys()) if (key.startsWith(prefix)) count += 1;
+    return count;
+  };
+  const evictExpiredAttempts = () => {
+    const now = attemptNow();
+    for (const [key, entry] of attempts) {
+      if (entry.endedAt !== null && now > entry.endedAt + attemptReplayWindowMs) attempts.delete(key);
+    }
+  };
   const signInLimiter = loginLimiter || createLoginLimiter();
   const send = typeof broadcast === 'function' ? broadcast : () => {};
   const sendEvent = typeof broadcastEvent === 'function' ? broadcastEvent : () => {};
@@ -3100,13 +3302,12 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
       };
     }
 
-    const rows = authDb
-      .prepare(
-        `SELECT daemon_name, worker_id, status, details_json, last_seen_at
-         FROM daemon_heartbeat
-         WHERE daemon_name IN ('pipeline', 'enrich', 'download')`
-      )
-      .all();
+    const rows = cachedStatement(
+      authDb,
+      `SELECT daemon_name, worker_id, status, details_json, last_seen_at
+       FROM daemon_heartbeat
+       WHERE daemon_name IN ('pipeline', 'enrich', 'download')`
+    ).all();
 
     if (!rows || rows.length === 0) {
       return {
@@ -3163,8 +3364,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
     const status = readPipelineDaemonStatus();
     if (isStubMode() || isAdminUser(req.user, authConfig) || !status.workers) return status;
     const memberCorpusIds = new Set(
-      authDb
-        .prepare('SELECT corpus_id FROM user_corpora WHERE user_id = ?')
+      cachedStatement(authDb, 'SELECT corpus_id FROM user_corpora WHERE user_id = ?')
         .all(req.user?.id)
         .map((row) => Number(row.corpus_id))
     );
@@ -3767,6 +3967,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
     return res.json({
       user: authUserPayload(req.user, req.user.last_corpus_id, authConfig),
       corpora,
+      boot_id: bootId,
     });
   });
 
@@ -4401,7 +4602,9 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
       // Strip any directory components from the client-supplied name so a crafted
       // multipart filename (e.g. "../../etc/x") cannot escape uploadDir. Normalize
       // backslashes first so Windows-style separators are handled on POSIX too.
-      const safeOriginalName = path.basename(String(file.originalname || '').replace(/\\/g, '/')) || 'upload';
+      // Decode first (FE-72), so the sanitization sees the real characters.
+      const originalName = recoverUtf8Name(String(file.originalname || ''));
+      const safeOriginalName = path.basename(originalName.replace(/\\/g, '/')) || 'upload';
       // A UUID makes the name unique by construction; staged_uploads, not the
       // name, binds the file to its uploader.
       cb(null, `${crypto.randomUUID()}-${clampUtf8Name(safeOriginalName, STAGED_NAME_MAX_BYTES)}`);
@@ -4474,7 +4677,17 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
   // --- END MODIFIED UPLOAD ENDPOINT ---
 
   // --- NEW ENDPOINT: Extract Bibliography ---
-  app.post('/api/extract-bibliography/:filename', requireAuthMiddleware, bindSubmittedCorpus, requireCorpusWriteAccess, async (req, res) => {
+  // Every reply of the extraction POST carries the process's boot id (FE-73,
+  // spec D8), the middlewares' refusals included.
+  const withBootId = (_req, res, next) => {
+    const json = res.json.bind(res);
+    res.json = (body) => json(
+      body && typeof body === 'object' && !Array.isArray(body) && !('boot_id' in body) ? { ...body, boot_id: bootId } : body
+    );
+    next();
+  };
+
+  app.post('/api/extract-bibliography/:filename', withBootId, requireAuthMiddleware, bindSubmittedCorpus, requireCorpusWriteAccess, async (req, res) => {
     const { filename } = req.params;
     // Reject path separators (Express decodes %2F into the param) and confirm the
     // resolved path stays inside UPLOADS_DIR. ensureInsideDirectory is the real
@@ -4482,12 +4695,24 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
     // substring — that would 400 legitimate names like "paper..v2.pdf".
     const corpusId = req.corpusId;
     const corpusTag = String(corpusId || 'none');
+    // An unscoped run (stub mode) keeps a null corpus on the wire.
+    const eventCorpusId = corpusId === null || corpusId === undefined || !Number.isFinite(Number(corpusId)) ? null : Number(corpusId);
+    // FE-73: an optional attempt id (omitted by old clients: no entry; any
+    // other non-matching value, null included, is refused), then a retry's
+    // expected boot id, both before any lookup or filesystem work.
+    const { attemptId, expectedBootId } = req.body || {};
+    if (attemptId !== undefined && (typeof attemptId !== 'string' || !EXTRACTION_ATTEMPT_ID_RE.test(attemptId))) {
+      return res.status(400).json({ error: 'Invalid attemptId', boot_id: bootId });
+    }
+    if (expectedBootId !== undefined && expectedBootId !== bootId) {
+      return res.status(412).json({ error: 'Server restarted', code: 'boot_changed', boot_id: bootId });
+    }
     if (!filename || filename.includes('/') || filename.includes('\\')) {
-      return res.status(400).json({ error: 'Invalid filename' });
+      return res.status(400).json({ error: 'Invalid filename', boot_id: bootId });
     }
     const inputPdfPath = path.join(UPLOADS_DIR, filename);
     if (!ensureInsideDirectory(UPLOADS_DIR, inputPdfPath)) {
-      return res.status(400).json({ error: 'Invalid filename' });
+      return res.status(400).json({ error: 'Invalid filename', boot_id: bootId });
     }
     // 404, not 403: the answer does not confirm another user's file.
     try {
@@ -4498,24 +4723,97 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
     } catch (error) {
       return sendServerError(req, res, '/api/extract-bibliography', error, 'Failed to start bibliography extraction');
     }
+    // A known attempt is never enqueued again: a replay answers its current
+    // state before any new-run filesystem check (the upload or its pages may
+    // be gone by now); the same id for another corpus or file is refused.
+    const attemptMapKey = attemptId ? attemptKey(req.user, attemptId) : null;
+    const known = attemptMapKey ? attempts.get(attemptMapKey) : null;
+    if (known) {
+      if (String(known.corpusId) !== String(corpusId) || known.filename !== filename) {
+        return res.status(409).json({ error: 'attemptId already used', boot_id: bootId });
+      }
+      return res.status(202).json({ attempt_id: attemptId, state: known.state, boot_id: bootId });
+    }
     const baseName = path.basename(filename, path.extname(filename)); // stable ingest_source
-    const existingPagesDir = path.join(BIB_OUTPUT_DIR, baseName);
+
+    // Each corpus extracts into its own page directory, and every artifact
+    // path is checked before anything is read or enqueued (BE-60, spec D7).
+    // The task below uses these checked paths and never rebuilds them.
+    // get_bib_pages.py gets pagesDir itself: an --output-dir whose last
+    // component equals the PDF's stem is written into directly, so producer
+    // and route agree even for a stem equal to the corpus id.
+    const outputDir = path.join(BIB_OUTPUT_DIR, 'corpora', corpusTag);
+    const pagesDir = path.join(outputDir, baseName);
+    // The legacy shared directory BIB_OUTPUT_DIR/<baseName> (reused when the
+    // upload is gone) is validated here too, before any existence probe: a
+    // missing one is simply no candidate, an existing one must pass the check.
+    // As a real directory directly under the root, only the name 'corpora'
+    // could reach another corpus's pages; that name is never legacy.
+    // A stem of '.' or '..' would leave the root, so it is refused before any
+    // filesystem probe.
+    const legacyCandidate = path.join(BIB_OUTPUT_DIR, baseName);
+    if (path.dirname(legacyCandidate) !== path.resolve(BIB_OUTPUT_DIR) && path.dirname(legacyCandidate) !== BIB_OUTPUT_DIR) {
+      console.error(`[/api/extract-bibliography] Artifact path refused: ${legacyCandidate}`);
+      return res.status(404).json({ error: EXTRACTION_UPLOAD_MISSING });
+    }
+    const legacyDir = baseName === 'corpora' ? null : legacyCandidate;
+    let legacyPresent = false;
+    if (legacyDir) {
+      try {
+        fs.lstatSync(legacyDir);
+        legacyPresent = true;
+      } catch (error) {
+        if (error?.code !== 'ENOENT') {
+          console.error(`[/api/extract-bibliography] lstat ${legacyDir} failed: ${error?.code ?? 'no code'} ${error?.message ?? error}`);
+          legacyPresent = null;
+        }
+      }
+    }
+    if (
+      !ensureCorporaDir() ||
+      path.dirname(pagesDir) !== outputDir ||
+      !checkArtifactPath(BIB_OUTPUT_DIR, outputDir) ||
+      !checkArtifactPath(BIB_OUTPUT_DIR, pagesDir) ||
+      legacyPresent === null ||
+      (legacyPresent && !checkArtifactPath(BIB_OUTPUT_DIR, legacyDir))
+    ) {
+      console.error(`[/api/extract-bibliography] Artifact path refused: ${pagesDir}`);
+      return res.status(404).json({ error: EXTRACTION_UPLOAD_MISSING });
+    }
 
     console.log(`[/api/extract-bibliography] Received request for: ${filename}`);
     console.log(`[/api/extract-bibliography] Input PDF path: ${inputPdfPath}`);
-    console.log(`[/api/extract-bibliography] Final bib output dir: ${BIB_OUTPUT_DIR}`);
+    console.log(`[/api/extract-bibliography] Page output dir: ${outputDir}`);
 
     const inputExists = fs.existsSync(inputPdfPath);
-    const pagesExist =
-      fs.existsSync(existingPagesDir) &&
-      fs.readdirSync(existingPagesDir).some((file) => file.toLowerCase().endsWith('.pdf'));
+    // With the upload gone, reuse extracted pages: the corpus's own first,
+    // else the legacy directory. Another corpus's directory is never reused.
+    let reuseDir = null;
+    if (!inputExists) {
+      const candidates = legacyPresent ? [pagesDir, legacyDir] : [pagesDir];
+      reuseDir = candidates.find((dir) => hasScraperInputPdf(dir)) || null;
+    }
 
     // 1. Check if we can proceed: either we have the uploaded PDF, or we can reuse extracted pages.
-    if (!inputExists && !pagesExist) {
+    if (!inputExists && !reuseDir) {
       console.error(`[/api/extract-bibliography] Input PDF not found: ${inputPdfPath}`);
-      console.error(`[/api/extract-bibliography] No existing extracted pages found in: ${existingPagesDir}`);
+      console.error(`[/api/extract-bibliography] No existing extracted pages found in: ${pagesDir} or the legacy directory`);
       return res.status(404).json({ error: EXTRACTION_UPLOAD_MISSING });
     }
+
+    // Capacity check, insert and enqueue run in one synchronous step.
+    let attempt = null;
+    if (attemptMapKey) {
+      evictExpiredAttempts();
+      if (attempts.size >= attemptCap || userAttemptCount(req.user) >= attemptPerUser) {
+        return res.status(429).json({ error: 'Too many extractions in progress', boot_id: bootId });
+      }
+      attempt = { corpusId, filename, state: 'queued', at: attemptNow(), endedAt: null };
+      attempts.set(attemptMapKey, attempt);
+    }
+    // Attempt-bearing events go to the initiating user only.
+    const eventTarget = attempt ? { userId: req.user?.id ?? null } : undefined;
+    const attemptFields = attempt ? { attempt_id: attemptId } : {};
 
     const queueState = enqueueExtractionTask(corpusId, async () => {
       await new Promise((resolveTask) => {
@@ -4528,14 +4826,16 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
           resolveTask();
         };
         const sendExtractionStarted = () => {
+          if (attempt) attempt.state = 'running';
           send(`[extract-status][corpus=${corpusTag}][base=${baseName}][file=${filename}] started`);
           sendEvent({
             kind: 'extraction',
             event: 'started',
-            corpus_id: Number.isFinite(Number(corpusId)) ? Number(corpusId) : null,
+            corpus_id: eventCorpusId,
             base_name: baseName,
             filename,
-          });
+            ...attemptFields,
+          }, eventTarget);
         };
         const sendExtractionSignal = ({ status = 'success', mode = '', reason = '' } = {}) => {
           const parts = [
@@ -4548,17 +4848,22 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
           ];
           if (mode) parts.push(`mode=${mode}`);
           if (reason) parts.push(`reason=${reason}`);
+          if (attempt) {
+            attempt.state = status === 'success' ? 'success' : 'failed';
+            attempt.endedAt = attemptNow();
+          }
           send(parts.join(' '));
           sendEvent({
             kind: 'extraction',
             event: 'done',
-            corpus_id: Number.isFinite(Number(corpusId)) ? Number(corpusId) : null,
+            corpus_id: eventCorpusId,
             base_name: baseName,
             filename,
             status,
             mode: mode || null,
             reason: reason || null,
-          });
+            ...attemptFields,
+          }, eventTarget);
         };
         const cleanupSharedUpload = async () => {
           if (!sharedUploadedFileName) return;
@@ -4647,6 +4952,34 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
             return true;
           };
 
+          // References this run produced are counted for its own corpus only,
+          // so rows another corpus's run wrote never count as this run's
+          // yield (BE-60). Every success path compares a count taken before
+          // its scraper call with one taken after. A count that fails is
+          // null, never zero: the run then cannot claim any yield and ends
+          // failed with reason=count_error.
+          const countIngestEntries = () => {
+            try {
+              if (!tableExists(authDb, 'ingest_entries')) return 0;
+              return Number(
+                authDb
+                  .prepare('SELECT COUNT(*) AS c FROM ingest_entries WHERE ingest_source = ? AND corpus_id IS ?')
+                  .get(baseName, corpusId ? Number(corpusId) : null)?.c || 0
+              );
+            } catch (error) {
+              console.error(`[/api/extract-bibliography] Counting ingest entries failed for ${filename}:`, error);
+              return null;
+            }
+          };
+          // Rows added since `before`, or null when either count failed.
+          const producedSince = (before) => {
+            if (before === null) return null;
+            const after = countIngestEntries();
+            return after === null ? null : after - before;
+          };
+
+          // True once it has sent the terminal signal (success, or failed on a
+          // count error); false leaves the failure signal to the caller.
           const runInlineFallback = async (reason) => {
             if (!inputExists) {
               console.error(`[/api/extract-bibliography] Cannot run inline fallback: input PDF missing (${inputPdfPath}).`);
@@ -4660,6 +4993,11 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
             send(
               `[/api/extract-bibliography][corpus=${corpusTag}] Triggering inline citation fallback (${why}, chunk_pages=${chunkPages || 0}).`
             );
+            const beforeCount = countIngestEntries();
+            if (beforeCount === null) {
+              sendExtractionSignal({ status: 'failed', mode: 'inline', reason: 'count_error' });
+              return true;
+            }
             const ok = await runApiScraper({
               inputPdf: inputPdfPath,
               extractMode: 'inline',
@@ -4668,19 +5006,29 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
               inlineModelOverride: inlineModels.pro,
               label: 'APIscraper inline fallback',
             });
-            if (ok) {
-              sendExtractionSignal({ status: 'success', mode: 'inline', reason: why });
+            if (!ok) return false;
+            const produced = producedSince(beforeCount);
+            if (produced === null) {
+              sendExtractionSignal({ status: 'failed', mode: 'inline', reason: 'count_error' });
+              return true;
             }
-            return ok;
+            if (produced <= 0) {
+              send(`[/api/extract-bibliography][corpus=${corpusTag}] Inline fallback produced 0 references.`);
+              return false;
+            }
+            sendExtractionSignal({ status: 'success', mode: 'inline', reason: why });
+            return true;
           };
 
           // Fast-path: if the upload is missing but we already have extracted page PDFs, run the scraper only.
-          if (!inputExists && pagesExist) {
-            console.log(`[/api/extract-bibliography] Upload missing; reusing extracted pages in ${existingPagesDir}`);
-            send(`[/api/extract-bibliography][corpus=${corpusTag}] Upload missing; reusing extracted pages in ${existingPagesDir}`);
+          if (reuseDir) {
+            console.log(`[/api/extract-bibliography] Upload missing; reusing extracted pages in ${reuseDir}`);
+            send(`[/api/extract-bibliography][corpus=${corpusTag}] Upload missing; reusing extracted pages in ${reuseDir}`);
             try {
-              const sourceMetadataPath = path.join(existingPagesDir, 'source_metadata.json');
-              if (fs.existsSync(sourceMetadataPath)) {
+              const sourceMetadataPath = path.join(reuseDir, 'source_metadata.json');
+              if (!isRegularFile(sourceMetadataPath)) {
+                send(`[/api/extract-bibliography][corpus=${corpusTag}] Source metadata sidecar not found after section extraction.`);
+              } else {
                 const parsed = JSON.parse(fs.readFileSync(sourceMetadataPath, 'utf8'));
                 const sourceMetadata = normalizeIngestSourceMetadata(parsed?.source_metadata);
                 if (sourceMetadata) {
@@ -4699,13 +5047,29 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
               console.warn(`[/api/extract-bibliography] Failed to read source metadata sidecar from reused pages: ${sourceMetaErr?.message || sourceMetaErr}`);
               send(`[/api/extract-bibliography][corpus=${corpusTag}] Source metadata sidecar could not be loaded from reused pages.`);
             }
+            const beforeCount = countIngestEntries();
+            if (beforeCount === null) {
+              sendExtractionSignal({ status: 'failed', mode: 'page_reuse', reason: 'count_error' });
+              await cleanupSharedUpload();
+              finishTask();
+              return;
+            }
             runApiScraper({
-              inputDir: existingPagesDir,
+              inputDir: reuseDir,
               extractMode: 'page',
               label: 'APIscraper (reused pages)',
             })
               .then((ok) => {
-                sendExtractionSignal({ status: ok ? 'success' : 'failed', mode: 'page_reuse' });
+                const produced = producedSince(beforeCount);
+                if (produced === null) {
+                  sendExtractionSignal({ status: 'failed', mode: 'page_reuse', reason: 'count_error' });
+                } else if (produced <= 0) {
+                  sendExtractionSignal({ status: 'failed', mode: 'page_reuse', reason: 'zero_yield' });
+                } else if (!ok) {
+                  sendExtractionSignal({ status: 'failed', mode: 'page_reuse' });
+                } else {
+                  sendExtractionSignal({ status: 'success', mode: 'page_reuse' });
+                }
               })
               .catch((error) => {
                 console.error(`[/api/extract-bibliography] Reused-page extraction failed for ${filename}:`, error);
@@ -4721,7 +5085,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
           // 3. Run get_bib_pages.py in background
           const getPagesArgs = [
             '--input-pdf', inputPdfPath,
-            '--output-dir', BIB_OUTPUT_DIR
+            '--output-dir', pagesDir
           ];
           if (sharedUploadedFileName) {
             getPagesArgs.push('--uploaded-file-name', sharedUploadedFileName);
@@ -4760,8 +5124,8 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
                 // get_bib_pages now writes source_metadata.json from the same Gemini call
                 // that detects reference sections; ingest it before page/inline extraction.
                 try {
-                  const sourceMetadataPath = path.join(existingPagesDir, 'source_metadata.json');
-                  if (fs.existsSync(sourceMetadataPath)) {
+                  const sourceMetadataPath = path.join(pagesDir, 'source_metadata.json');
+                  if (isRegularFile(sourceMetadataPath)) {
                     const parsed = JSON.parse(fs.readFileSync(sourceMetadataPath, 'utf8'));
                     const sourceMetadata = normalizeIngestSourceMetadata(parsed?.source_metadata);
                     if (sourceMetadata) {
@@ -4786,7 +5150,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
                 }
 
                 // Proceed to page-level parsing when extracted pages exist; otherwise fallback to inline citation extraction.
-                const jsonSubDir = existingPagesDir;
+                const jsonSubDir = pagesDir;
                 const pageFiles = fs.existsSync(jsonSubDir)
                   ? fs.readdirSync(jsonSubDir).filter((file) => file.endsWith('.pdf'))
                   : [];
@@ -4806,19 +5170,11 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
                 // that "succeeds" (exit 0) but yields nothing escalates to a
                 // stronger model instead of silently reporting success. Cheap by
                 // default; escalate only when the cheap model returns nothing.
-                const countIngestEntries = () => {
-                  try {
-                    if (!tableExists(authDb, 'ingest_entries')) return 0;
-                    return Number(
-                      authDb
-                        .prepare('SELECT COUNT(*) AS c FROM ingest_entries WHERE ingest_source = ?')
-                        .get(baseName)?.c || 0
-                    );
-                  } catch {
-                    return 0;
-                  }
-                };
                 const beforeCount = countIngestEntries();
+                if (beforeCount === null) {
+                  sendExtractionSignal({ status: 'failed', mode: 'page', reason: 'count_error' });
+                  return;
+                }
                 const runPageMode = async (pageLabel, extractModelOverride = null) => {
                   await runApiScraper({
                     inputDir: jsonSubDir,
@@ -4826,7 +5182,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
                     extractModelOverride,
                     label: pageLabel,
                   });
-                  return countIngestEntries() - beforeCount;
+                  return producedSince(beforeCount);
                 };
                 // Inline mode re-reads the whole PDF with a citation-extraction
                 // prompt. Switching MODE (not just bumping the model on the same
@@ -4844,7 +5200,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
                     label: inlineLabel,
                     model: inlineModel,
                   });
-                  return countIngestEntries() - beforeCount;
+                  return producedSince(beforeCount);
                 };
 
                 // 1) cheap default page model (RAG_FEEDER_API_EXTRACT_MODEL)
@@ -4853,7 +5209,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
 
                 // 2) cheap INLINE on a 0-yield — the mode switch recovers flaky
                 //    page-mode misses without paying for the pro model.
-                if (produced <= 0) {
+                if (produced !== null && produced <= 0) {
                   const cheapInline = inlineModels.cheap;
                   send(`[/api/extract-bibliography][corpus=${corpusTag}] Page mode produced 0 references; retrying with cheap inline (${cheapInline}).`);
                   produced = await runInlineMode('APIscraper inline', cheapInline);
@@ -4861,19 +5217,23 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
                 }
 
                 // 3) last resort: inline with the pro model (RAG_FEEDER_API_INLINE_MODEL)
-                if (produced <= 0) {
+                if (produced !== null && produced <= 0) {
                   const proInline = inlineModels.pro;
                   send(`[/api/extract-bibliography][corpus=${corpusTag}] Still 0 references; final fallback to inline (${proInline}).`);
                   produced = await runInlineMode('APIscraper inline', proInline);
                   producedMode = 'inline';
                 }
 
+                if (produced === null) {
+                  sendExtractionSignal({ status: 'failed', mode: producedMode, reason: 'count_error' });
+                  return;
+                }
                 if (produced <= 0) {
                   sendExtractionSignal({ status: 'failed', mode: producedMode, reason: 'zero_after_escalation' });
                   return;
                 }
 
-                console.log(`[/api/extract-bibliography] Bibliography extraction complete for ${filename} (${produced} reference(s) via ${producedMode}). Output in ${BIB_OUTPUT_DIR}.`);
+                console.log(`[/api/extract-bibliography] Bibliography extraction complete for ${filename} (${produced} reference(s) via ${producedMode}). Output in ${pagesDir}.`);
                 send(`[/api/extract-bibliography][corpus=${corpusTag}] Bibliography extraction complete for ${filename} (${produced} reference(s)).`);
                 sendExtractionSignal({ status: 'success', mode: producedMode });
               } catch (error) {
@@ -4895,6 +5255,12 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
       });
     });
 
+    // An attempt's reply is D8's: the task starts after it (its started
+    // event says so). A request without an attempt id keeps today's reply.
+    if (attempt) {
+      res.status(202).json({ attempt_id: attemptId, state: 'queued', boot_id: bootId });
+      return;
+    }
     res.status(202).json({
       message: queueState.queued
         ? 'Bibliography extraction queued.'
@@ -4904,7 +5270,16 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
       state: queueState.queued ? 'queued' : 'started',
       queued: queueState.queued,
       queue_position: queueState.queuePosition,
+      boot_id: bootId,
     });
+  });
+
+  // The caller's own attempt only, and only while the caller can still read
+  // its corpus; anything else is 'unknown' (FE-73, spec D8).
+  app.get('/api/extract-bibliography/attempts/:attemptId', requireAuthMiddleware, (req, res) => {
+    const entry = attempts.get(attemptKey(req.user, String(req.params.attemptId || '')));
+    const readable = entry && (isStubMode() || resolveCorpusRole(authDb, req.user, entry.corpusId, authConfig));
+    return res.json({ state: readable ? entry.state : 'unknown', boot_id: bootId });
   });
   // --- END NEW ENDPOINT ---
 
@@ -6118,6 +6493,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
         params.push(...requestedTypes);
       }
 
+      // Built from the requested ids and types: prepared per request, never cached (D4).
       const rows = authDb
         .prepare(
           `SELECT id, corpus_id, job_type, status, parameters_json, result_json, created_at, started_at, finished_at

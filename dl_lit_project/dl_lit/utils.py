@@ -50,6 +50,15 @@ class FetchResult(list):
 _missing_openalex_api_key_warned = False
 
 
+def _pause(seconds, stop_event=None) -> bool:
+    """Sleep ``seconds``; with a ``stop_event`` wait on it instead, so a set event ends the wait at
+    once. Returns True when the event ended it."""
+    if stop_event is None:
+        time.sleep(seconds)
+        return False
+    return stop_event.wait(seconds)
+
+
 class ServiceRateLimiter:
     """
     A thread-safe rate limiter for multiple services with different rate limits.
@@ -71,10 +80,15 @@ class ServiceRateLimiter:
         self.last_request_ts = {service: 0.0 for service in service_config}
         self.blocked_until_ts = {service: 0.0 for service in service_config}
 
-    def wait_if_needed(self, service_name, units=1):
+    def wait_if_needed(self, service_name, units=1, stop_event=None):
         """
         Blocks until a request can be made to the specified service without exceeding its rate limit.
+
+        With a ``stop_event`` every wait is a wait on that event: once it is set the call returns
+        False at once, without logging a request.
         """
+        if stop_event is not None and stop_event.is_set():
+            return False
         # Get the config for the service, or fall back to default
         config = self.service_config.get(service_name, self.service_config.get('default'))
         if not config:
@@ -108,7 +122,8 @@ class ServiceRateLimiter:
                 print(
                     f"Service '{service_name}' is temporarily unavailable. Waiting for {wait_seconds:.2f} seconds."
                 )
-                time.sleep(wait_seconds)
+                if _pause(wait_seconds, stop_event):
+                    return False
                 now = datetime.now()
                 now_ts = time.monotonic()
 
@@ -121,7 +136,8 @@ class ServiceRateLimiter:
                     print(
                         f"Rate spacing for '{service_name}' reached. Waiting for {wait_seconds:.2f} seconds."
                     )
-                    time.sleep(wait_seconds)
+                    if _pause(wait_seconds, stop_event):
+                        return False
                     now = datetime.now()
                     now_ts = time.monotonic()
 
@@ -137,7 +153,8 @@ class ServiceRateLimiter:
 
                 if time_to_wait.total_seconds() > 0:
                     print(f"Rate limit for '{service_name}' reached. Waiting for {time_to_wait.total_seconds():.2f} seconds.")
-                    time.sleep(time_to_wait.total_seconds())
+                    if _pause(time_to_wait.total_seconds(), stop_event):
+                        return False
                     # Recalculate after waiting to keep totals accurate.
                     now = datetime.now()
                     while self.request_logs[service_name] and (now - self.request_logs[service_name][0][0]) > window:
@@ -510,6 +527,9 @@ def redact_openalex_request_error(exc: requests.RequestException) -> requests.Re
         return requests.RequestException(message, **kwargs)
 
 
+_OPENALEX_STOPPED_MESSAGE = 'OpenAlex quota exhausted; stopped before sending this request.'
+
+
 def openalex_request_json(
     *,
     endpoint: str | None = None,
@@ -522,12 +542,24 @@ def openalex_request_json(
     retries: int = 3,
     mailto: str | None = None,
     allow_redirects: bool = True,
+    stop_event=None,
+    billable: bool | None = None,
 ):
     """GET an OpenAlex endpoint or URL with the key, retries and quota handling; returns the JSON.
 
     With ``allow_redirects=False`` a redirect is never followed (the next hop would get the key
     and mailto too): a 3xx answer raises OpenAlexRedirectNotFollowed. The default leaves the
     session's redirect handling as it is.
+
+    ``stop_event`` (a ``threading.Event`` shared by the requests of one job): it is checked before
+    every attempt and again after the rate limiter's wait, right before the HTTP request; once set,
+    OpenAlexRateLimitExceeded is raised without sending anything. The limiter's wait and the retry
+    backoff are waits on the event, so they end as soon as it is set. This call sets it itself just
+    before it raises OpenAlexRateLimitExceeded, so the job's other requests stop too.
+
+    ``billable``: None classifies the request as today (``openalex_id:``/``doi:`` filters count as
+    lookups, which skip the daily-budget wait cap); True treats it as billable, so a daily-budget
+    ``429`` beyond the wait cap raises at once instead of sleeping.
     """
     if endpoint and url:
         raise ValueError('Provide either endpoint or url, not both')
@@ -553,20 +585,39 @@ def openalex_request_json(
     request_url, request_params = _merge_query_params(request_url, extra_params)
     wait_cap_seconds = env_float('RAG_FEEDER_OPENALEX_MAX_WAIT_SEC', 15.0, minimum=0.0)
     http = session or requests
-    billable_request = not _is_openalex_lookup_request(request_url, request_params)
+    if billable is None:
+        billable_request = not _is_openalex_lookup_request(request_url, request_params)
+    else:
+        billable_request = bool(billable)
+
+    def quota_error(message):
+        # Set before raising, so the job's other requests stop before their next attempt.
+        if stop_event is not None:
+            stop_event.set()
+        return OpenAlexRateLimitExceeded(message)
+
+    def check_stop():
+        if stop_event is not None and stop_event.is_set():
+            raise OpenAlexRateLimitExceeded(_OPENALEX_STOPPED_MESSAGE)
 
     remaining_block = rate_limiter.remaining_block_seconds('openalex_billable') if (rate_limiter and billable_request) else 0.0
     if remaining_block > wait_cap_seconds:
-        raise OpenAlexRateLimitExceeded(_openalex_quota_message(remaining_block))
+        raise quota_error(_openalex_quota_message(remaining_block))
 
     last_error = None
     for attempt in range(retries):
         try:
+            check_stop()
             if rate_limiter:
                 remaining_block = rate_limiter.remaining_block_seconds('openalex_billable') if billable_request else 0.0
                 if remaining_block > wait_cap_seconds:
-                    raise OpenAlexRateLimitExceeded(_openalex_quota_message(remaining_block))
-                rate_limiter.wait_if_needed('openalex')
+                    raise quota_error(_openalex_quota_message(remaining_block))
+                if stop_event is None:
+                    rate_limiter.wait_if_needed('openalex')
+                else:
+                    # The limiter's wait ends as soon as another request hits the quota.
+                    rate_limiter.wait_if_needed('openalex', stop_event=stop_event)
+            check_stop()  # another request may have hit the quota while this one waited
 
             get_options = {} if allow_redirects else {'allow_redirects': False}
             response = http.get(
@@ -587,10 +638,10 @@ def openalex_request_json(
                 if wait_seconds is None:
                     wait_seconds = 2 ** attempt
                 if billable_request and wait_seconds > wait_cap_seconds:
-                    raise OpenAlexRateLimitExceeded(_openalex_quota_message(wait_seconds))
+                    raise quota_error(_openalex_quota_message(wait_seconds))
                 if attempt == retries - 1:
-                    raise OpenAlexRateLimitExceeded(_openalex_quota_message(wait_seconds))
-                time.sleep(wait_seconds)
+                    raise quota_error(_openalex_quota_message(wait_seconds))
+                _pause(wait_seconds, stop_event)
                 continue
 
             if not allow_redirects and 300 <= int(response.status_code) < 400:
@@ -602,7 +653,7 @@ def openalex_request_json(
             if response.status_code in (500, 502, 503, 504):
                 if attempt == retries - 1:
                     response.raise_for_status()
-                time.sleep(2 ** attempt)
+                _pause(2 ** attempt, stop_event)  # a set stop event ends the backoff; the next attempt checks it
                 continue
 
             response.raise_for_status()
@@ -614,7 +665,7 @@ def openalex_request_json(
             if attempt == retries - 1:
                 # The message holds the request URL, api_key included: never let that escape.
                 raise redact_openalex_request_error(exc) from None
-            time.sleep(2 ** attempt)
+            _pause(2 ** attempt, stop_event)
 
     if last_error is not None:
         raise redact_openalex_request_error(last_error) from None

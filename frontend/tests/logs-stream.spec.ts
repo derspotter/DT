@@ -15,7 +15,7 @@ type TailBody = { entries: string[]; next_cursor: number; has_more: boolean }
 // `file`, when given, is the persisted log: every tail request is answered
 // from it by offset (cursor = newest lines to skip), as the backend pages.
 async function boot(page: Page, hash: string, file: string[] | null = null) {
-  const handle: { socket: WebSocketRoute | null; connects: number } = { socket: null, connects: 0 }
+  const handle: { socket: WebSocketRoute | null; connects: number; attemptIds: string[] } = { socket: null, connects: 0, attemptIds: [] }
   const errors: string[] = []
   // `tail.answer`, when set, answers the next /api/logs/tail request (and is
   // then cleared); every tail request's cursor is recorded.
@@ -60,6 +60,12 @@ async function boot(page: Page, hash: string, file: string[] | null = null) {
       const answer = tail.answer
       tail.answer = null
       return fulfil(route, answer ? await answer() : { entries: [], next_cursor: 0, has_more: false })
+    }
+    if (path === '/api/process_pdf') return fulfil(route, { message: 'File uploaded successfully.', filename: 'paper.pdf' })
+    if (path === '/api/extract-bibliography/paper.pdf') {
+      const attemptId = String(route.request().postDataJSON()?.attemptId)
+      handle.attemptIds.push(attemptId)
+      return fulfil(route, { attempt_id: attemptId, state: 'queued', boot_id: 'boot-1' }, 202)
     }
     if (path === '/api/corpus') return fulfil(route, { items: [], total: 0, source: 'api', stage_totals: {} })
     if (path === '/api/seed/sources') return fulfil(route, { sources: [], total: 0, source: 'api' })
@@ -118,13 +124,20 @@ test('lines received on another tab appear when the logs tab opens, capped at th
   await expect(page.getByText(live('[pipeline] line 6000'), { exact: true })).toBeVisible()
 })
 
+// The extraction frames carry the attempt id of the Extract click (FE-73).
 test('a JSON extraction frame drives the extraction card and a promotion frame is ignored', async ({ page }) => {
-  const { handle, errors } = await boot(page, '#/logs')
+  const { handle, errors } = await boot(page, '#/workspace')
+  await page.locator('input[type="file"]').first().setInputFiles({ name: 'paper.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4\n%%EOF\n') })
+  await page.locator('.upload-item', { hasText: 'paper.pdf' }).getByRole('button', { name: 'Extract' }).click()
+  await expect.poll(() => handle.attemptIds.length).toBe(1)
+  await expect(page.locator('.upload-item', { hasText: 'paper.pdf' }).locator('.status')).toHaveText('queued')
+  const attemptId = handle.attemptIds[0]
+  await page.evaluate(() => { window.location.hash = '#/logs' })
   handle.socket!.send(live('[pipeline] before frames'))
   await expect(panel(page)).toHaveAttribute('data-log-count', '1')
 
   handle.socket!.send(JSON.stringify({ kind: 'promotion', corpus_id: 1, promoted: 3 }))
-  handle.socket!.send(JSON.stringify({ kind: 'extraction', event: 'started', corpus_id: 1, base_name: 'paper', filename: 'paper.pdf' }))
+  handle.socket!.send(JSON.stringify({ kind: 'extraction', event: 'started', corpus_id: 1, base_name: 'paper', filename: 'paper.pdf', attempt_id: attemptId }))
   await page.waitForTimeout(600)
   await expect(panel(page)).toHaveAttribute('data-log-count', '1')
   await expect(page.locator('.log-line')).toHaveCount(1)
@@ -138,8 +151,9 @@ test('a JSON extraction frame drives the extraction card and a promotion frame i
   await page.waitForTimeout(400)
   await expect(progress).toBeVisible()
   await expect(page.getByText('Extraction queued...')).toBeVisible()
-  handle.socket!.send(JSON.stringify({ kind: 'extraction', event: 'done', status: 'failed', corpus_id: 1, base_name: 'paper', filename: 'paper.pdf' }))
+  handle.socket!.send(JSON.stringify({ kind: 'extraction', event: 'done', status: 'failed', corpus_id: 1, base_name: 'paper', filename: 'paper.pdf', attempt_id: attemptId }))
   await expect(progress).toHaveCount(0)
+  await expect(page.locator('.upload-item', { hasText: 'paper.pdf' }).locator('.status')).toHaveText('failed')
   expect(errors).toEqual([])
 })
 

@@ -373,6 +373,97 @@ def test_match_debug_prints_only_behind_the_flag(monkeypatch, capsys, flag, expe
     assert ("DEBUG: Evaluating potential matches" in out) is expect_debug
 
 
+# --- PY-28 (D11): Crossref/OpenAlex first, Semantic Scholar as the fallback -----------
+
+TITLE = "A study of things"
+
+
+def _crossref_candidate():
+    return {**_candidate(TITLE), "id": "crossref:10.1/cr", "doi": "10.1/cr"}
+
+
+def _s2_candidate():
+    return {**_candidate(TITLE), "id": "s2:abc", "semantic_scholar_url": "https://s2.example/abc"}
+
+
+class _OrderSearcher:
+    """Records the order of searches; each answer comes from the per-step table (default: empty)."""
+
+    def __init__(self, answers, enable_openalex_fallback=False):
+        self.answers = answers
+        self.enable_openalex_fallback = enable_openalex_fallback
+        self.calls = []
+
+    def search(self, title, year, container, abstract, keywords, step, rate_limiter=None, doi=None):
+        self.calls.append(step)
+        return self.answers.get(step) or {"step": step, "results": [], "success": True}
+
+    def search_semantic_scholar_match(self, title):
+        self.calls.append("s2_match")
+        return self.answers.get("s2_match") or {"step": "s2_match", "results": [], "success": True}
+
+
+def _ok(*results):
+    return {"results": list(results), "success": True}
+
+
+API_ERROR = {"results": [], "success": False, "error": "503 Service Unavailable"}
+
+
+def _run(searcher, **ref):
+    from dl_lit import OpenAlexScraper
+
+    return OpenAlexScraper.process_single_reference(
+        {"title": TITLE, "authors": ["Jane Doe"], "year": 2020, **ref},
+        searcher, _NoRateLimit(), fetch_references=False, fetch_citations=False, return_diagnostics=True,
+    )
+
+
+def test_a_crossref_match_never_asks_semantic_scholar():
+    searcher = _OrderSearcher({8: _ok(_crossref_candidate()), "s2_match": _ok(_s2_candidate())})
+    enriched, diag = _run(searcher)
+    assert searcher.calls == [8]
+    assert diag["status"] == "matched" and diag["attempted_steps"] == [8]
+    assert enriched["crossref_json"]["id"] == "crossref:10.1/cr"
+
+
+def test_semantic_scholar_answers_only_after_crossref_found_nothing():
+    searcher = _OrderSearcher({"s2_match": _ok(_s2_candidate())})
+    enriched, diag = _run(searcher)
+    assert searcher.calls == [8, "s2_match"]
+    assert diag["status"] == "matched" and diag["attempted_steps"] == [8, "s2_match"]
+    assert enriched["url"] == "https://s2.example/abc"
+
+
+def test_a_doi_hit_asks_neither_crossref_nor_semantic_scholar():
+    searcher = _OrderSearcher({0: _ok(_candidate(TITLE)), 8: _ok(_crossref_candidate()), "s2_match": _ok(_s2_candidate())})
+    enriched, diag = _run(searcher, doi="10.1/x")
+    assert searcher.calls == [0]
+    assert enriched and diag["status"] == "matched"
+
+
+def test_a_crossref_api_error_then_a_semantic_scholar_match_is_matched():
+    searcher = _OrderSearcher({8: API_ERROR, "s2_match": _ok(_s2_candidate())})
+    enriched, diag = _run(searcher)
+    assert searcher.calls == [8, "s2_match"]
+    assert enriched and diag["status"] == "matched"
+
+
+def test_both_empty_after_a_crossref_api_error_is_an_api_error():
+    searcher = _OrderSearcher({8: API_ERROR})
+    enriched, diag = _run(searcher)
+    assert searcher.calls == [8, "s2_match"]
+    assert enriched is None and diag["status"] == "api_error"
+
+
+def test_with_the_openalex_fallback_its_steps_run_before_semantic_scholar():
+    searcher = _OrderSearcher({"s2_match": _ok(_s2_candidate())}, enable_openalex_fallback=True)
+    enriched, diag = _run(searcher)
+    assert searcher.calls == [8, 1, 2, 3, 4, 5, 6, 7, 9, "s2_match"]
+    assert diag["attempted_steps"][-1] == "s2_match"
+    assert enriched["url"] == "https://s2.example/abc"
+
+
 # --- worker.log(): one append handle -------------------------------------------------
 
 @pytest.fixture
@@ -1018,7 +1109,11 @@ def test_the_cli_fetches_citing_works_only_for_openalex_matches(keyed_env, tmp_p
 
     assert len(out) == 3
     assert out[0]["citing_works_ids"] == [
-        {"openalex_id": "https://openalex.org/W99", "title": None, "authors": [], "year": None, "doi": None, "type": None}
+        {
+            "openalex_id": "https://openalex.org/W99", "title": None, "authors": [], "year": None, "doi": None, "type": None,
+            # D9: the citing mapping carries the count fields and publication_date.
+            "referenced_works_count": None, "cited_by_count": None, "publication_date": None,
+        }
     ]
     assert out[1]["citing_works_ids"] == []
     assert out[2] == _REF_UNMATCHED
