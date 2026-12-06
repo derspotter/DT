@@ -25,7 +25,14 @@ by CI's `npm test` and `python -m pytest tests -q` without changes.
 (legacy syntax) + Vite 7, Playwright (mocked); Python 3.11
 (`/home/jay/DT/dl_lit_project/.venv/bin/python`), pytest, sqlite3, requests.
 
-**Spec:** `docs/superpowers/specs/2026-12-06-review-fixes-10-performance-design.md` at `c61aff5`.
+**Spec:** `docs/superpowers/specs/2026-12-06-review-fixes-10-performance-design.md` (at `c61aff5`,
+plus the plan pre-flight 1 spec edits in this commit: D3's tie-break note, D8's click-time boot id
+and `412` handling).
+
+Revised after the plan pre-flight
+(`.superpowers/sdd/2026-12-06-review-fixes-10-performance/plan-preflight-1.md`); every finding is a
+**controller ruling (plan pre-flight 1)**. There is no further pre-flight; per-task Codex gates
+follow.
 Each task names its decisions (D1–D11); read them, including every "controller ruling
 (pre-flight N)" paragraph, with the task. Where this plan and the spec differ, the spec wins.
 
@@ -46,7 +53,8 @@ Each task names its decisions (D1–D11); read them, including every "controller
 | 5 Keyword expansion (PY-07) | Python | parallel to 1–4 |
 | 6 Enrichment pool, source order (PY-08, PY-28) | Python | after 5 |
 
-- `backend/src/app.js`: Tasks 1, 2, 3, 4, in that order. Task 4 reorders the head of the extraction
+- `backend/src/app.js`: Tasks 1, 2, 3, 4, in that order. `backend/src/index.js`: Task 1
+  (refresh start) and Task 4 (event forwarder). Task 4 reorders the head of the extraction
   route that Task 3 builds (replay lookup before D7's filesystem steps).
 - `dl_lit/OpenAlexScraper.py`: Task 5 (`fetch_referenced_work_details`, new
   `fetch_work_details_batch`, `fetch_citing_work_ids`) and Task 6 (`process_single_reference`).
@@ -137,16 +145,21 @@ Spec D1, D2, D3.
     oracle.
   - `corpus-list.test.js`: every golden case also runs (a) after `ensureWorkSortKeys` + a full
     refresh and (b) with the table present and every key stale; output equal to the script each
-    time. Plan test: `EXPLAIN QUERY PLAN` of the scoped PDF-label query shows a search using
-    `corpus_id=?`. Page-label test: 1,000 extra `search_runs` and 1,000 markers in another corpus;
-    a 5-row page's search-label and marker statements return at most the page's keys (wrapped
-    `.all`); the PDF-label query is excluded from the count.
+    time. The tied-marker case asserts the winner directly: the later-inserted marker's label
+    (spec D3's user-visible exception). Plan test: `EXPLAIN QUERY PLAN` of the scoped PDF-label
+    query shows a search using `corpus_id=?`. Page-label test (plan pre-flight 1): 1,000 extra
+    `search_runs` and 1,000 off-page markers **in the requested corpus**, with several markers on
+    some returned works; a 5-row page's search-label statement returns at most the page's search
+    keys and the marker statement only rows of the returned works (wrapped `.all`); the PDF-label
+    query is excluded from the count.
   - `corpus-sort-keys.test.js` (1,000 works, table present, refreshed): counting re-registrations
     of the three UDFs → `q` and `title:asc` listings call them 0 times; `metadata:asc` over ASCII
     statuses calls `dt_corpus_lower` 0 times; a listing runs no `INSERT`/`UPDATE`/`DELETE`
     (wrapped `prepare`/`run`); a Python `sqlite3` `UPDATE works SET title = 'Zürich …'` succeeds
-    and `q=zürich` finds the row (one call), 0 calls after one refresh (skip when the interpreter
-    is missing, as the golden tests do); `INSERT OR IGNORE` and `UPDATE OR IGNORE` leave the key
+    and `q=zürich` finds the row through the fallback in both the grouped count and the page
+    statement (`total` 1 and the item returned; the UDF runs for that row in each), then 0 calls
+    after one refresh (plan pre-flight 1; skip when the interpreter is missing, as the golden
+    tests do); `INSERT OR IGNORE` and `UPDATE OR IGNORE` leave the key
     stale; 2,500 stale rows → 1,000 per refresh; with another connection in `BEGIN IMMEDIATE`,
     refresh returns `busy: true`, writes nothing, and `busy_timeout` reads its old value; query
     plans with `q` keep `idx_works_year_id` (large default sort) and `idx_corpus_works_added`
@@ -177,10 +190,19 @@ Spec D1, D2, D3.
 Spec D4, D5.
 
 **Files:**
-- Modify: `backend/src/dbHelpers.js`, `backend/src/pipelineReads.js` (`memoised` stamp, `:50`).
+- Modify: `backend/src/pipelineReads.js` (`memoised` stamp `:50`, the count queries).
 - Modify: `backend/src/app.js`: `getCorpusRoleForUser` `:1291`, `resolveCorpusRole` `:1308`,
   `ensureLastCorpus` `:1321`, `getUserById` `:1991`, the live-refresh routes (`:5691`, `:6040`,
-  `:6050`, `:6063`, `:6368`, `:6408`) and their helpers; `listPendingKantroposWorkItems`
+  `:6050`, `:6063`, `:6368`, `:6408`) and their helpers. The full worker-status path (plan
+  pre-flight 1), every statement of which goes through `cachedStatement`:
+  `requireAuth` → `getUserById`, `ensureLastCorpus` (select, update), `resolveCorpusRole`
+  (admin `SELECT 1 FROM corpora`, `getCorpusRoleForUser`); `dbDrivenWorkerStatus` (`:6339`) →
+  `readPipelineDaemonStatus` (`:3091`: `tableExists('daemon_heartbeat')`, the heartbeat select);
+  `readWorkerBacklogSummary` (`:3188`: `tableExists('works')`, `readWorkStateCounts` with the
+  `memoised` stamp and its count queries in `pipelineReads.js`, `corpusIsSmall`). The schema and
+  membership lookups still execute on every call; only their statements are reused.
+- Modify: `backend/src/dbHelpers.js`: `tableExists` and `listTableColumns`' probe use
+  `cachedStatement` (fixed SQL; `PRAGMA table_info(${table})` stays inline); `listPendingKantroposWorkItems`
   `:1792-1894`, `upstreamFileIsPresent` `:1896-1904`, `buildKantroposBrowsePayload` `:1906`.
 - Test: `backend/tests/db-helpers.test.js`, `backend/tests/kantropos-browse.test.js`; create
   `backend/tests/hot-statements.test.js`.
@@ -196,10 +218,13 @@ Spec D4, D5.
 - [ ] **Step 1: Write the tests.**
   - `db-helpers.test.js`: same SQL → same statement object; another db → another object.
   - `hot-statements.test.js` (`jest.spyOn(Database.prototype, 'prepare')`): two `GET /api/auth/me`
-    prepare the `getUserById` SQL at most once in total; the second of two
-    `GET /api/pipeline/worker/status` polls prepares nothing; deleting the caller's
-    `user_corpora` row between requests turns the next into today's no-access answer; 20
-    `GET /api/pipeline/jobs/summary` polls with different `job_ids` leave the cache size unchanged.
+    prepare the `getUserById` SQL at most once in total; two admin
+    `GET /api/pipeline/worker/status` polls succeed, with the backlog memo invalidated between
+    them (`resetWorkStateMemo()` or a write), and the second prepares nothing while still
+    recomputing the backlog (plan pre-flight 1); deleting the caller's `user_corpora` row between
+    requests turns the next into today's no-access answer; jobs-summary with varying numbers of
+    `job_ids` and `types`, then one shape repeated: the repeated shape's dynamic statement is
+    prepared again (it is not cached).
   - `kantropos-browse.test.js`: 30 pending works (5 missing files, 1 path a directory),
     `pendingLimit=10`: today's `pending_items_count` and `pending_skipped_missing_file`;
     `fs.statSync` 0 calls on those paths; `fs.promises.stat` 30 calls; two concurrent browses → 30
@@ -283,14 +308,20 @@ Spec D8. Runs after Task 3.
 - Modify: `backend/src/app.js`: `createApp` (boot id, attempt map), extraction route head and
   events (`:4477`, `:4532`, `:4552`), new `GET /api/extract-bibliography/attempts/:attemptId`,
   `/api/auth/me` (`:3765`).
-- Modify: `backend/src/logSocket.js` (`deliver`, `broadcastEvent` `:59-66`, `:111-114`).
-- Modify: `frontend/src/lib/api.js` (`extractBibliography` `:293`; new `fetchExtractionAttempt`).
+- Modify: `backend/src/logSocket.js` (`deliver`, `broadcastEvent` `:59-66`, `:111-114`) and
+  `backend/src/index.js` (the forwarder `broadcastEvent(payload)` at `:99-101` becomes
+  `broadcastEvent(payload, target)` and passes `target` through; plan pre-flight 1).
+- Modify: `frontend/src/lib/api.js` (`extractBibliography` `:293`; new `fetchExtractionAttempt`;
+  `requestJson`'s error path `:101-104` keeps `code` and `boot_id` from the error body on the thrown
+  error, so the client can see `412 boot_changed`; plan pre-flight 1).
 - Modify: `frontend/src/App.svelte`: `persistStoredUploads` `:781`, `restoreStoredUploads`
-  `:812`, `updateExtractionProgressFromLog` `:1127-1330` (drop the `:1260` status write),
+  `:812`, `extractionEventFromObject` `:893` (keeps `attempt_id`, keeps a `null` corpus id as
+  `null`), `updateExtractionProgressFromLog` `:1127-1330` (drop the `:1260` status write),
   sign-out (`:1992`, `:2011`), `extractForItem` `:2722`, `handleExtractionFrame` `:4509`,
   `ws.onopen` `:4583`, the dev-only hook block `:4787`.
 - Test: create `backend/tests/extraction-attempts.test.js`; extend
-  `backend/tests/log-socket.test.js`; extend `frontend/tests/seed-upload.spec.ts`.
+  `backend/tests/log-socket.test.js`; extend and migrate `frontend/tests/seed-upload.spec.ts` and
+  migrate `frontend/tests/logs-stream.spec.ts` (`:121`).
 
 **Interfaces:**
 - Produces (server): `createApp({ …, extractionAttempts: { cap = 1000, replayWindowMs = 3_600_000, now = Date.now } })`;
@@ -316,13 +347,25 @@ Spec D8. Runs after Task 3.
     `queued` → `running` → `failed` for a zero-yield run, `unknown` for another user's id and an
     unknown id.
   - `log-socket.test.js`: two corpus members connected; an attempt-bearing frame reaches only the
-    initiator, without `user_id`; a frame without `attempt_id` reaches both.
+    initiator, without `user_id`; a frame without `attempt_id` reaches both. End to end (plan
+    pre-flight 1): with the real `index.js` wiring (or `createApp` given the same forwarder over a
+    live `logSocket`), a real extraction POST by member 1 delivers its `started` frame to member
+    1's socket only.
+  - Existing fixtures (plan pre-flight 1): `seed-upload.spec.ts` (`:438`) splits the one
+    extraction matcher into the POST and the status GET, echoes `attempt_id` and `boot_id` with a
+    `state`, and its exact-body assertion becomes `{ corpusId, attemptId }` (plus
+    `expectedBootId` on retries); its cross-corpus and progress checks keep their assertions.
+    `logs-stream.spec.ts` (`:121`) tags its extraction frames with the attempt id of the click it
+    drives, and keeps its progress assertions.
   - `seed-upload.spec.ts` (routed, two corpora, `page.clock`): every frontend case listed in spec
     D8 Tests, including: POST held across A→B→A and a reconnect → busy, no GET sent, one GET after
     the `202`; the unknown guard through `__dtExtraction.applyStatus`; aborted / 408 / 502 retried
     with the same id; a scheduled retry cancelled by `done` and by sign-out; `412 boot_changed` →
-    outcome unknown, no more POSTs, Extract enabled; 10 min of aborts → same; a 403 retry → one
-    GET, `running` busy, `unknown` → outcome unknown; late `done` after A→B→A over outcome unknown →
+    outcome unknown, no more POSTs, **0 status GETs**, Extract enabled; 10 min of aborts → same; a
+    403 retry → **exactly 1 GET**, `running` (same boot id) busy, `unknown` → outcome unknown; a
+    lost first reply followed by a corpus switch whose `/me` carries a new `boot_id`: the retry
+    still sends the click-time `expectedBootId` and gets 412 (no second run), then outcome unknown
+    (plan pre-flight 1); late `done` after A→B→A over outcome unknown →
     `Extraction failed`, saved row never holds the message; terminal beats late replies; B's
     `localStorage` key byte-equal; attempt-1 replies ignored under attempt 2; foreign `started`
     ignored; text log lines change no status.
@@ -335,12 +378,15 @@ Spec D8. Runs after Task 3.
     validation and `ownsStagedUpload` → map lookup (replay → `202`; other corpus/file → 409) →
     Task 3's filesystem steps → capacity check, insert and enqueue in one synchronous step.
     Eviction removes only terminal entries past `endedAt + replayWindowMs`.
-  - Client: the entry map and rules of D8 (resolved/unresolved, retries with `expectedBootId`
-    and session/attempt recheck before each send, terminal wins, exact corpus match, outcome
+  - Client: the entry map and rules of D8 (resolved/unresolved; `clickBootId` snapshotted at the
+    click and used by pre-ack retries and their reconciliation; the first POST sends no
+    `expectedBootId`; `412 boot_changed` handled before the general retry-4xx rule; retries with
+    session/attempt recheck before each send, terminal wins, exact corpus match, outcome
     unknown kept until matching `done`/new attempt/sign-out and saved without its message, status
     checks on restore and inside `onopen` after the identity guard, deferred GET after the `202`).
 - [ ] **Step 4: GREEN.** The Step 2 commands pass; `cd frontend && npx vite build`; then
-  `cd frontend && E2E_FRONTEND_PORT=5190 npx playwright test tests/logs-stream.spec.ts tests/session.spec.ts --workers=1`.
+  `cd frontend && E2E_FRONTEND_PORT=5190 npx playwright test tests/logs-stream.spec.ts tests/session.spec.ts --workers=1`
+  (`logs-stream.spec.ts` after its migration).
 - [ ] **Step 5: Commit**: `extraction: idempotent attempts with boot id, initiator-only events and session-safe rows (FE-73)`
 
 ---
@@ -394,8 +440,14 @@ Spec D9.
   - `processed` at depth 2 counts leaves;
   - legacy: `_fetch_upstream_candidates` without `with_rows` returns a list;
     `_collect_candidate_ids(..., direction='upstream')` returns `([], ids)`.
-  - `test_openalex_partial.py`: the citing-quota case asserts the partial citing rows are kept
-    and no detail fetch runs; the seed-expand quota cases are unchanged.
+  - `test_openalex_partial.py` (plan pre-flight 1): the keyword-crawl quota cases
+    (`test_keyword_expansion_stops_on_quota`, `test_keyword_detail_fetch_stops_on_quota`,
+    `test_keyword_detail_quota_keeps_partial_details_and_stops_the_crawl` `:291`,
+    `test_keyword_citing_quota_keeps_the_partial_candidates`) intercept the new batch path
+    (`fetch_work_details_batch` / the crawl's citing call) instead of `fetch_referenced_work_details`
+    and `_collect_candidate_ids`, and assert the quota stop, retained partials and bare ids, no
+    detail fetch after a citing quota, and no next level; no test can reach the network. The
+    promoted-seed cases (`test_seed_expand_*`) stay on their existing helpers, unchanged.
 - [ ] **Step 2: RED.** `/home/jay/DT/dl_lit_project/.venv/bin/python -m pytest tests/test_keyword_expansion_batching.py tests/test_openalex_partial.py -q`:
   9 requests instead of 3, missing parameters.
 - [ ] **Step 3: Implement** per D9: levels; downstream refresh → rank → detail phases, upstream
@@ -422,7 +474,12 @@ Spec D10, D11.
 - Modify: `dl_lit_project/dl_lit/OpenAlexScraper.py`: `process_single_reference`
   (`:1228-1257` moves after `:1306-1330`).
 - Test: create `dl_lit_project/tests/test_worker_enrich_pool.py` (reuse `_daemon` from
-  `tests/test_worker_recovery.py:52`); extend `dl_lit_project/tests/test_hygiene.py`.
+  `tests/test_worker_recovery.py:52`); extend `dl_lit_project/tests/test_hygiene.py`; migrate
+  `tests/test_cli_download_leases.py` (`:804`, `:1200`: the `_attempt_raw_download` stubs become
+  `download_ref` stubs returning a failure, so the real downloader is never reached) and
+  `tests/test_download_path.py` (`:369`: the direct `_attempt_raw_download` call becomes
+  `_raw_download_fetch` then `_record_raw_download`, keeping its raw failure-payload assertion);
+  plan pre-flight 1.
 
 **Interfaces:**
 - Produces (`worker.py`): `_raw_download_fetch(entry) -> dict` (no DB; result or failure
@@ -448,7 +505,7 @@ Spec D10, D11.
   then yield queries before each refill; all DB calls on the main thread; staged file discarded
   on every outcome) and D11 (order only; payload builder, gates and diagnostics unchanged).
 - [ ] **Step 4: GREEN.** The two files pass; then
-  `/home/jay/DT/dl_lit_project/.venv/bin/python -m pytest tests/test_cli_download_leases.py tests/test_hung_items.py tests/test_worker_enrich_no_expansion.py tests/test_worker_watchdog.py tests/test_worker_recovery.py -q`
+  `/home/jay/DT/dl_lit_project/.venv/bin/python -m pytest tests/test_cli_download_leases.py tests/test_download_path.py tests/test_hung_items.py tests/test_worker_enrich_no_expansion.py tests/test_worker_watchdog.py tests/test_worker_recovery.py -q`
   (including `test_cli_download_leases.py:787`). `git grep --untracked -n "RAG_FEEDER_ENRICH_WAVE_SIZE" -- backend/scripts`
   finds only the in-flight cap.
 - [ ] **Step 5: Commit**: `worker: refilled enrich pool with network-only threads; Crossref/OpenAlex before Semantic Scholar (PY-08, PY-28)`

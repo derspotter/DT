@@ -285,7 +285,10 @@ normalization and tie-break: controller ruling (pre-flight 2).**
 - **The `seed` sort** orders by the label itself, so it needs labels for the whole filtered set:
   it runs the same loaders with the keys of the full filtered `light` row set
   (`corpusList.js:408`), once per request, as today; nothing is kept after the request.
-- User-visible: none.
+- User-visible: none, with one exception (controller ruling, plan pre-flight 1): when two seed
+  markers of one work have the same `marked_at`, the later-inserted one now always wins, so that
+  work's seed label (and its place in the `seed` sort) can differ from what today's scan order
+  happened to pick.
 - Tests, `corpus-list.test.js`: golden cases unchanged. The parity fixture
   (`fixtures/corpus-list.sql`) gains an `ingest_source_metadata` row whose `ingest_source` is
   padded with spaces and U+00A0, and two markers for one work with equal `marked_at` and different
@@ -510,7 +513,9 @@ says so and the user decides.
   knows the current boot id from sign-in on. A restart changes it.
 - **Retries carry the expected boot id (controller ruling, pre-flight 6).** An automatic retry sends
   `expectedBootId`: the boot id of the attempt's first valid acknowledgement if it has one, else
-  the last boot id the client has seen (from `/api/auth/me` or any reply). A first POST from a
+  the boot id the client knew **at the click**, snapshotted into the entry then (controller ruling,
+  plan pre-flight 1: a later `/me` read, for example on a corpus switch, may already carry a
+  restarted server's id and must not let a retry pass the guard). A first POST from a
   fresh click sends none, and the attempt takes its `bootId` from its first valid acknowledgement
   (so a stale `/me` value never turns a confirmed new run into outcome unknown). The server checks
   `expectedBootId`, when present, right after authorization and the `attemptId` check, before the
@@ -548,8 +553,9 @@ says so and the user decides.
   sending. Events without an attempt id keep today's corpus delivery.
 - **Client map.** A module-level `extractionAttempts = new Map()` in `App.svelte`, key
   `${authUser.id}:${corpusId}:${backendFilename}`, value
-  `{ attemptId, bootId, startedAt, status, message, resolved, ambiguous, checkDeferred, retryTimer }`.
-  `bootId` is set from the attempt's first valid acknowledgement (pre-flight 6). Sign-out
+  `{ attemptId, bootId, clickBootId, startedAt, status, message, resolved, ambiguous, checkDeferred, retryTimer }`.
+  `bootId` is set from the attempt's first valid acknowledgement (pre-flight 6); `clickBootId` is
+  the boot id known at the click (plan pre-flight 1). Sign-out
   (`sessionEpoch` bump, `:1992`, `:2011`) clears the map and cancels every `retryTimer`.
 - **Row states.** Busy (`extracting`/`queued`, **Extract** disabled), terminal (`extracted`,
   `failed`), or **outcome unknown**: message "Outcome unknown — check the seed list", **Extract**
@@ -561,8 +567,11 @@ says so and the user decides.
     error text (nothing was enqueued);
   - a 4xx (except 408) on a **retry** after an ambiguous failure is not proof about the first POST
     (controller ruling, pre-flight 5: access or artifacts may have changed since): the client
-    sends one caller-scoped status GET; a definite state from the same boot id is applied,
-    anything else (`unknown`, another error, another boot id) makes the row outcome unknown.
+    sends one caller-scoped status GET; a definite state whose `boot_id` equals the boot id that
+    retry sent (the click-time snapshot or the acknowledged one) is applied, anything else
+    (`unknown`, another error, another boot id) makes the row outcome unknown. A
+    `412 boot_changed` is handled before this rule: outcome unknown at once, no GET (controller
+    ruling, plan pre-flight 1).
 - **Ambiguous failures are retried with the same id, for at most 10 minutes (controller ruling,
   pre-flight 5).** Ambiguous: no HTTP status (network error, timeout, aborted fetch), 408, 500,
   502, 503, 504. The client resends the POST with the **same** id after 2 s, 5 s, 10 s, then every
