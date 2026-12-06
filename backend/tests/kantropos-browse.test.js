@@ -399,18 +399,31 @@ describe('Kantropos browse read path', () => {
       throw new Error(`never reached: ${label}`)
     }
     const start = (req) => req.then((res) => res)
-    // Holds every fs.promises.stat until release(); records each call.
+    // Holds every fs.promises.stat until release(); records each call and the
+    // most stats outstanding at once (any path: PDFs, directory, metadata.bib).
     const gateStats = () => {
       const realStat = fs.promises.stat.bind(fs.promises)
       let open
       const gate = new Promise((resolve) => {
         open = resolve
       })
+      const counts = { outstanding: 0, max: 0 }
       const spy = jest.spyOn(fs.promises, 'stat').mockImplementation(async (...args) => {
-        await gate
-        return realStat(...args)
+        counts.outstanding += 1
+        counts.max = Math.max(counts.max, counts.outstanding)
+        try {
+          await gate
+          return await realStat(...args)
+        } finally {
+          counts.outstanding -= 1
+        }
       })
-      return { spy, release: () => open() }
+      return { spy, counts, release: () => open() }
+    }
+    // Opens the gate and lets every started request finish, whatever failed.
+    const settle = async (release, requests) => {
+      release()
+      await Promise.allSettled(requests.filter(Boolean))
     }
     // Counts the browse's pass-1 read: the last synchronous step before its probes.
     const countPass1 = () => {
@@ -443,14 +456,23 @@ describe('Kantropos browse read path', () => {
 
     test('two concurrent browses share the probes', async () => {
       const pass1 = countPass1()
-      const { spy, release } = gateStats()
-      const first = start(browseC())
-      await until(() => probeCalls(spy) > 0, 'first browse probing')
-      const second = start(browseC())
-      // Both requests are in the probe phase while the first one's stats are held.
-      await until(() => pass1.n === 2, 'second browse probing')
-      release()
+      const { spy, counts, release } = gateStats()
+      let first
+      let second
+      try {
+        first = start(browseC())
+        await until(() => probeCalls(spy) > 0, 'first browse probing')
+        second = start(browseC())
+        // Both requests are in the probe phase while the first one's stats are held.
+        await until(() => pass1.n === 2, 'second browse probing')
+        await flush()
+        // Two cold browses (30 PDFs, 2 directories, 2 metadata.bib) share 16 slots.
+        expect(counts.outstanding).toBe(16)
+      } finally {
+        await settle(release, [first, second])
+      }
       const [a, b] = await Promise.all([first, second])
+      expect(counts.max).toBe(16)
       expect([a.status, b.status]).toEqual([200, 200])
       expect([a.body.summary.pending_items_count, b.body.summary.pending_items_count]).toEqual([24, 24])
       expect(probeCalls(spy)).toBe(30)
@@ -461,12 +483,16 @@ describe('Kantropos browse read path', () => {
 
     test('an assignment change while probes are held cannot split the response', async () => {
       const { spy, release } = gateStats()
-      const pending = start(browseC())
-      await until(() => probeCalls(spy) > 0, 'browse probing')
-      // The admin moves the probe corpus to another target mid-browse.
-      withDb((db) => db.prepare("UPDATE corpus_kantropos_assignments SET target_id = 'target-b' WHERE corpus_id = ?").run(fx.c4))
+      let pending
       try {
-        release()
+        try {
+          pending = start(browseC())
+          await until(() => probeCalls(spy) > 0, 'browse probing')
+          // The admin moves the probe corpus to another target mid-browse.
+          withDb((db) => db.prepare("UPDATE corpus_kantropos_assignments SET target_id = 'target-b' WHERE corpus_id = ?").run(fx.c4))
+        } finally {
+          await settle(release, [pending])
+        }
         const res = await pending
         expect(res.status).toBe(200)
         const topLevel = res.body.assigned_corpora.map((c) => c.id)

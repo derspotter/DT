@@ -1552,7 +1552,7 @@ async function listKantroposCorporaOverview(db, { targetId, assignmentsByTarget 
       : KANTROPOS_TARGETS.filter((target) => String(target.id) === String(targetId));
   return Promise.all(targets.map(async (target) => {
     const targetPath = String(target.path || '').trim();
-    const statOrNull = (filePath) => (filePath ? fs.promises.stat(filePath).catch(() => null) : Promise.resolve(null));
+    const statOrNull = (filePath) => (filePath ? boundedStat(filePath) : Promise.resolve(null));
     const metadataBibPath = targetPath ? path.join(targetPath, 'metadata.bib') : '';
     // existsSync semantics: any entry that stats counts as existing.
     const [directoryStats, metadataBibStats] = await Promise.all([statOrNull(targetPath), statOrNull(metadataBibPath)]);
@@ -1921,15 +1921,18 @@ export function configureUpstreamFileProbe(options = {}) {
   return { cacheSize: () => state.cache.size, outstanding: () => state.active };
 }
 
-// A freed slot passes straight to the next waiter, so a newcomer cannot slip
-// in between and exceed the cap.
-async function statIsFile(state, filePath) {
+// fs.promises.stat under the global cap shared by every Kantropos browse stat
+// (PDF probes, target directory, metadata.bib); null on any error. A freed
+// slot passes straight to the next waiter, so a newcomer cannot slip in
+// between and exceed the cap.
+async function boundedStat(filePath) {
+  const state = upstreamProbe;
   if (state.active < state.maxInFlight) state.active += 1;
   else await new Promise((resolve) => state.waiting.push(resolve));
   try {
-    return (await fs.promises.stat(filePath)).isFile() === true;
+    return await fs.promises.stat(filePath);
   } catch {
-    return false;
+    return null;
   } finally {
     const next = state.waiting.shift();
     if (next) next();
@@ -1950,7 +1953,8 @@ export function probeUpstreamFile(filePath) {
   }
   const pending = state.inFlight.get(key);
   if (pending) return pending;
-  const probe = statIsFile(state, key).then((present) => {
+  const probe = boundedStat(key).then((stats) => {
+    const present = stats?.isFile() === true;
     state.inFlight.delete(key);
     state.cache.set(key, { present, at: state.now() });
     while (state.cache.size > state.maxEntries) state.cache.delete(state.cache.keys().next().value);
