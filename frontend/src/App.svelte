@@ -27,7 +27,6 @@
     importSeed,
     extractBibliography,
     fetchExtractionAttempt,
-    getKnownBootId,
     fetchIngestStats,
     fetchIngestRuns,
     fetchSeedSources,
@@ -749,15 +748,6 @@
     persistStoredUploads()
   }
 
-  function updateUploadByBackendFilename(backendFilename, patch) {
-    const normalized = String(backendFilename || '').trim()
-    if (!normalized) return
-    uploads = uploads.map((item) =>
-      String(item.backendFilename || '').trim() === normalized ? { ...item, ...patch } : item
-    )
-    persistStoredUploads()
-  }
-
   // Saved rows belong to one user and one corpus, so a second user of the
   // browser never sees the first one's rows (FE-68). The older corpus-only
   // key is neither read nor deleted.
@@ -781,10 +771,11 @@
 
   // The upload list is saved best effort (FE-64): a full or blocked
   // localStorage must not fail the upload. The warning flag is module-level.
+  // Returns true when the list was written.
   function persistStoredUploads(nextUploads = uploads) {
-    if (typeof window === 'undefined') return
+    if (typeof window === 'undefined') return false
     const key = uploadStorageKey()
-    if (!key) return
+    if (!key) return false
     const extractedBaseNames = new Set(
       (ingestRuns || [])
         .map((run) => String(run?.ingest_source || '').trim())
@@ -793,7 +784,8 @@
     const persisted = (nextUploads || [])
       .filter((item) => String(item?.backendFilename || '').trim())
       .filter((item) => !extractedBaseNames.has(String(item.backendFilename || '').replace(/\.pdf$/i, '')))
-      .filter((item) => normalizeStoredUploadStatus(item.status) !== 'extracted')
+      // An extracted row is saved too (a restored attempt result, FE-73); the
+      // ingest-runs prune drops it once its run is listed.
       .map((item) => ({
         id: String(item.id || item.backendFilename),
         name: String(item.name || item.backendFilename),
@@ -804,11 +796,13 @@
       }))
     try {
       window.localStorage.setItem(key, JSON.stringify(persisted))
+      return true
     } catch (error) {
       if (!uploadStorageWarned) {
         uploadStorageWarned = true
         console.warn('[uploads] could not save the upload list:', error?.message)
       }
+      return false
     }
   }
 
@@ -902,7 +896,8 @@
       attemptId: typeof parsed.attempt_id === 'string' ? parsed.attempt_id : '',
       corpusId: attemptCorpusId(parsed.corpus_id),
       baseName: String(parsed.base_name || '').trim(),
-      filename: String(parsed.filename || '').trim(),
+      // Exactly as stored: an attempt matches its file name byte for byte.
+      filename: typeof parsed.filename === 'string' ? parsed.filename : '',
       status: String(parsed.status || 'success').trim().toLowerCase(),
       mode: String(parsed.mode || '').trim().toLowerCase(),
       reason: String(parsed.reason || '').trim(),
@@ -1490,6 +1485,7 @@
       const me = await fetchMe()
       // Requested under an earlier session (sign-out, then a new sign-in).
       if (epoch !== sessionEpoch) return false
+      noteBootId(me)
       if (authStatus !== 'authenticated' || !me?.user) return false
       // The user switched corpus meanwhile; this answer may predate the switch.
       if (currentCorpusId !== corpusIdAtRequest) return false
@@ -1673,6 +1669,7 @@
     try {
       const payload = await fetchMe()
       if (epoch !== sessionEpoch) return
+      noteBootId(payload)
       authUser = payload.user
       corpora = payload.corpora || []
       currentCorpusId = authUser?.last_corpus_id || (corpora[0]?.id ?? null)
@@ -2024,6 +2021,7 @@
   // Returns as soon as `lostSession()` says a sign-out or expiry took it
   // over; errors reach the caller's catch.
   async function openSignedInSession(me, lostSession) {
+    noteBootId(me)
     authUser = me.user
     corpora = me.corpora || []
     currentCorpusId = authUser?.last_corpus_id || currentCorpusId || corpora[0]?.id || null
@@ -2289,6 +2287,7 @@
       if (epoch !== sessionEpoch) return
       const me = await fetchMe()
       if (epoch !== sessionEpoch) return
+      noteBootId(me)
       authUser = me.user
       corpora = me.corpora || []
       currentCorpusId = authUser?.last_corpus_id || nextId
@@ -2322,6 +2321,7 @@
       if (epoch !== sessionEpoch) return
       const me = await fetchMe()
       if (epoch !== sessionEpoch) return
+      noteBootId(me)
       authUser = me.user
       corpora = me.corpora || []
       currentCorpusId = authUser?.last_corpus_id || currentCorpusId
@@ -2375,6 +2375,7 @@
       if (epoch !== sessionEpoch) return
       const me = await fetchMe()
       if (epoch !== sessionEpoch) return
+      noteBootId(me)
       authUser = me.user
       corpora = me.corpora || []
       currentCorpusId = authUser?.last_corpus_id || payload?.selected_corpus_id || corpora[0]?.id || null
@@ -2724,12 +2725,14 @@
 
   // FE-73, spec D8: extraction attempts. Each Extract click is one attempt
   // with an opaque id; its entry is keyed by user, corpus (exact) and stored
-  // file name. Only the attempt's own POST replies, its structured events and
-  // its status replies change the entry; the visible row follows only while
-  // the entry's user is signed in and its corpus is the one shown.
+  // file name (byte for byte). Only the attempt's own POST replies, its
+  // structured events and its status replies change the entry; the visible
+  // row follows only while the entry's user is signed in and its corpus is
+  // the one shown.
   const extractionAttempts = new Map()
   // Ambiguous failures are retried with the same id after 2 s, 5 s, 10 s, then
-  // every 30 s, until 10 minutes after the click.
+  // every 30 s. An attempt still without a definite answer 10 minutes after
+  // the click is outcome unknown, whatever is in flight.
   const EXTRACTION_RETRY_DELAYS_MS = [2_000, 5_000, 10_000]
   const EXTRACTION_RETRY_EVERY_MS = 30_000
   const EXTRACTION_RETRY_LIMIT_MS = 600_000
@@ -2741,6 +2744,13 @@
     running: { status: 'extracting', message: 'Extracting bibliography' },
     success: { status: 'extracted', message: 'Extraction complete' },
     failed: { status: 'failed', message: 'Extraction failed' },
+  }
+  // The server's boot id from the latest /me of this session (recorded only
+  // after the session check); an Extract click snapshots it.
+  let knownBootId = ''
+
+  function noteBootId(me) {
+    if (typeof me?.boot_id === 'string') knownBootId = me.boot_id
   }
 
   function attemptCorpusId(value) {
@@ -2776,17 +2786,29 @@
 
   function showAttempt(entry) {
     if (!attemptIsShown(entry)) return
-    updateUploadByBackendFilename(entry.filename, { status: entry.status, message: entry.message })
+    uploads = uploads.map((item) =>
+      item.backendFilename === entry.filename ? { ...item, status: entry.status, message: entry.message } : item
+    )
+    persistStoredUploads()
   }
 
   function clearAttemptRetry(entry) {
     if (!entry.retryTimer) return
     clearTimeout(entry.retryTimer)
     entry.retryTimer = null
+    entry.retryDueAt = 0
+  }
+
+  function clearAttemptTimers(entry) {
+    clearAttemptRetry(entry)
+    if (entry.deadlineTimer) {
+      clearTimeout(entry.deadlineTimer)
+      entry.deadlineTimer = null
+    }
   }
 
   function clearExtractionAttempts() {
-    for (const entry of extractionAttempts.values()) clearAttemptRetry(entry)
+    for (const entry of extractionAttempts.values()) clearAttemptTimers(entry)
     extractionAttempts.clear()
   }
 
@@ -2801,15 +2823,22 @@
     if (state === 'running') entry.running = true
     entry.status = row.status
     entry.message = message || row.message
-    if (attemptIsTerminal(entry)) clearAttemptRetry(entry)
+    if (attemptIsTerminal(entry)) clearAttemptTimers(entry)
     showAttempt(entry)
     if (state === 'running' && attemptIsShown(entry)) ensureExtractionRunActive(entry.baseName, entry.filename)
+  }
+
+  // A definite answer from the server: no retry, no deadline.
+  function resolveAttempt(entry, bootId) {
+    entry.bootId = bootId
+    entry.resolved = true
+    clearAttemptTimers(entry)
   }
 
   // Ends the progress card when it shows this attempt's file.
   function endAttemptProgress(entry, succeeded) {
     if (!attemptIsShown(entry) || !extractionProgress.active) return
-    if (extractionProgress.backendFilename !== entry.filename) return
+    if (extractionProgress.backendFilename !== String(entry.filename).trim()) return
     updateExtractionProgress({
       phase: succeeded ? 'finalizing' : 'completed',
       detail: succeeded ? 'Finalizing extracted entries...' : 'Extraction failed.',
@@ -2831,7 +2860,7 @@
 
   function markAttemptUnknown(entry) {
     if (attemptIsTerminal(entry)) return
-    clearAttemptRetry(entry)
+    clearAttemptTimers(entry)
     entry.status = 'unknown'
     entry.message = OUTCOME_UNKNOWN_MESSAGE
     showAttempt(entry)
@@ -2843,7 +2872,8 @@
     const corpusId = attemptCorpusId(currentCorpusId)
     const key = extractionAttemptKey(authUser.id, corpusId, item.backendFilename)
     const previous = extractionAttempts.get(key)
-    if (previous) clearAttemptRetry(previous)
+    if (previous) clearAttemptTimers(previous)
+    const startedAt = Date.now()
     const entry = {
       key,
       attemptId: newExtractionAttemptId(),
@@ -2856,25 +2886,36 @@
       // boot id known at the click (a later /me may already be a restarted
       // server's).
       bootId: '',
-      clickBootId: getKnownBootId(),
-      startedAt: Date.now(),
+      clickBootId: knownBootId,
+      startedAt,
+      deadlineAt: startedAt + EXTRACTION_RETRY_LIMIT_MS,
       status: 'extracting',
       message: 'Submitting extraction request...',
       resolved: false,
       ambiguous: false,
       checkDeferred: false,
       retryTimer: null,
+      retryDueAt: 0,
+      deadlineTimer: null,
       retries: 0,
       running: false,
+      // Only the newest status GET's reply applies.
+      statusSeq: 0,
     }
     extractionAttempts.set(key, entry)
+    entry.deadlineTimer = setTimeout(() => {
+      entry.deadlineTimer = null
+      if (!attemptIsCurrent(entry) || entry.resolved) return
+      markAttemptUnknown(entry)
+    }, EXTRACTION_RETRY_LIMIT_MS)
     showAttempt(entry)
     await sendExtractionAttempt(entry)
   }
 
   // The first POST sends no expected boot id; a retry sends the acknowledged
   // one, else the click's. The reply lands on the entry wherever the user is
-  // now (A→B→A keeps it); only a sign-out or a newer attempt drops it.
+  // now (A→B→A keeps it); only a sign-out or a newer attempt drops it, and
+  // once the attempt has settled a late reply changes nothing.
   async function sendExtractionAttempt(entry, { retry = false } = {}) {
     const expectedBootId = retry ? entry.bootId || entry.clickBootId || undefined : undefined
     let payload
@@ -2885,11 +2926,13 @@
         expectedBootId,
       })
     } catch (error) {
-      if (!attemptIsCurrent(entry) || attemptIsTerminal(entry)) return
+      if (!attemptIsCurrent(entry) || attemptIsTerminal(entry) || entry.resolved) return
       handleAttemptPostError(entry, error, expectedBootId)
       return
     }
     if (!attemptIsCurrent(entry) || attemptIsTerminal(entry)) return
+    // A reply for another attempt is not this attempt's answer.
+    if (payload?.attempt_id !== entry.attemptId) return
     apiStatus = 'online'
     const state = String(payload?.state || '')
     const bootId = typeof payload?.boot_id === 'string' ? payload.boot_id : ''
@@ -2897,9 +2940,7 @@
       markAttemptUnknown(entry)
       return
     }
-    entry.bootId = bootId
-    entry.resolved = true
-    clearAttemptRetry(entry)
+    resolveAttempt(entry, bootId)
     settleAttempt(entry, state)
     // A restore or reconnect while the POST was pending skipped its check.
     if (entry.checkDeferred) {
@@ -2935,39 +2976,47 @@
 
   function scheduleAttemptRetry(entry) {
     clearAttemptRetry(entry)
-    const remaining = EXTRACTION_RETRY_LIMIT_MS - (Date.now() - entry.startedAt)
+    const remaining = entry.deadlineAt - Date.now()
     if (remaining <= 0) {
       markAttemptUnknown(entry)
       return
     }
     const delay = EXTRACTION_RETRY_DELAYS_MS[entry.retries] ?? EXTRACTION_RETRY_EVERY_MS
     entry.retries += 1
+    // Past the deadline the deadline timer settles the attempt instead.
+    if (delay >= remaining) return
+    entry.retryDueAt = Date.now() + delay
     entry.retryTimer = setTimeout(() => {
       entry.retryTimer = null
+      entry.retryDueAt = 0
       if (!attemptIsCurrent(entry) || entry.resolved || attemptIsTerminal(entry)) return
-      if (Date.now() - entry.startedAt >= EXTRACTION_RETRY_LIMIT_MS) {
-        markAttemptUnknown(entry)
-        return
-      }
       void sendExtractionAttempt(entry, { retry: true })
-    }, Math.min(delay, remaining))
+    }, delay)
+  }
+
+  // A status GET; returns the reply only when it is still the newest GET of
+  // a current entry, else null (a stale sample never applies).
+  async function fetchAttemptStatus(entry) {
+    const seq = ++entry.statusSeq
+    let reply
+    try {
+      reply = await fetchExtractionAttempt(entry.attemptId)
+    } catch {
+      reply = null
+    }
+    if (!attemptIsCurrent(entry) || seq !== entry.statusSeq) return { stale: true, reply: null }
+    return { stale: false, reply }
   }
 
   // One caller-scoped status GET: a definite state from the boot id the retry
   // sent is applied, anything else is outcome unknown.
   async function reconcileAttempt(entry, sentBootId) {
     clearAttemptRetry(entry)
-    let reply = null
-    try {
-      reply = await fetchExtractionAttempt(entry.attemptId)
-    } catch {
-      reply = null
-    }
-    if (!attemptIsCurrent(entry) || attemptIsTerminal(entry)) return
+    const { stale, reply } = await fetchAttemptStatus(entry)
+    if (stale || attemptIsTerminal(entry) || entry.resolved) return
     entry.checkDeferred = false
     if (reply && ATTEMPT_ROWS[reply.state] && sentBootId && reply.boot_id === sentBootId) {
-      entry.bootId = reply.boot_id
-      entry.resolved = true
+      resolveAttempt(entry, reply.boot_id)
       settleAttempt(entry, reply.state)
       return
     }
@@ -2978,14 +3027,9 @@
   async function checkAttemptStatus(entry) {
     if (!entry.resolved || attemptIsTerminal(entry)) return
     const attemptId = entry.attemptId
-    let reply
-    try {
-      reply = await fetchExtractionAttempt(attemptId)
-    } catch {
-      return
-    }
-    if (entry.session !== sessionEpoch) return
-    applyAttemptStatusReply(extractionAttempts.get(entry.key), attemptId, reply)
+    const { stale, reply } = await fetchAttemptStatus(entry)
+    if (stale || !reply) return
+    applyAttemptStatusReply(entry, attemptId, reply)
   }
 
   // A status reply applies only to a resolved entry that still holds that
@@ -3013,37 +3057,35 @@
       return
     }
     if (entry.status === 'extracted' || entry.status === 'failed') return
-    clearAttemptRetry(entry)
+    clearAttemptTimers(entry)
     settleAttempt(entry, extractionEvent.status === 'success' ? 'success' : 'failed', { overUnknown: true })
   }
 
   // After restoreStoredUploads: the shown corpus's entries overlay their rows.
-  // A terminal entry is saved under the active key and then dropped; outcome
-  // unknown stays (a late `done` may still come); a busy one is checked once,
-  // or after its 202 while the POST is pending.
+  // A terminal entry is saved under the active key and dropped only once that
+  // write succeeded; outcome unknown stays (a late `done` may still come); a
+  // busy one is checked once, or after its 202 while the POST is pending.
   function overlayExtractionAttempts() {
     const checks = []
     const settled = []
     for (const entry of extractionAttempts.values()) {
       if (!attemptIsShown(entry)) continue
       uploads = uploads.map((item) =>
-        String(item.backendFilename || '').trim() === entry.filename
-          ? { ...item, status: entry.status, message: entry.message }
-          : item
+        item.backendFilename === entry.filename ? { ...item, status: entry.status, message: entry.message } : item
       )
       if (entry.status === 'extracted' || entry.status === 'failed') settled.push(entry)
       else if (entry.status === 'unknown') continue
       else if (entry.resolved) checks.push(entry)
       else entry.checkDeferred = true
     }
-    if (settled.length > 0) {
-      persistStoredUploads()
+    if (settled.length > 0 && persistStoredUploads()) {
       for (const entry of settled) extractionAttempts.delete(entry.key)
     }
     for (const entry of checks) void checkAttemptStatus(entry)
   }
 
-  // On a log reconnect: events may have been missed meanwhile.
+  // On every log socket open: events sent while it was closed (or before it
+  // first opened) are gone.
   function recheckExtractionAttempts() {
     for (const entry of extractionAttempts.values()) {
       if (!attemptIsShown(entry) || attemptIsTerminal(entry)) continue
@@ -4826,7 +4868,7 @@
     }
 
     const baseMatches = extractionProgress.baseName && extractionEvent.baseName === extractionProgress.baseName
-    const fileMatches = extractionProgress.backendFilename && extractionEvent.filename === extractionProgress.backendFilename
+    const fileMatches = extractionProgress.backendFilename && extractionEvent.filename.trim() === extractionProgress.backendFilename
     if (extractionProgress.active && corpusMatches && (baseMatches || fileMatches)) {
       updateExtractionProgress({
         phase: extractionEvent.status === 'success' ? 'finalizing' : 'completed',
@@ -4880,9 +4922,9 @@
       ws.onopen = () => {
         if (logsSocket !== ws) return
         logsStatus = 'connected'
-        // Extraction events sent while the socket was down are gone; the
-        // attempts' status endpoint tells what happened (FE-73).
-        if (reconnect) recheckExtractionAttempts()
+        // Extraction events sent while the socket was down (or not yet open)
+        // are gone; the attempts' status endpoint tells what happened (FE-73).
+        recheckExtractionAttempts()
         if (reconnect && logsDisconnectedAt) {
           // Live lines exist only for the pipeline view; another type has no gap.
           if (logsType === 'pipeline') {
@@ -5099,8 +5141,8 @@
         entry: (key) => {
           const entry = extractionAttempts.get(key)
           if (!entry) return null
-          const { attemptId, bootId, clickBootId, status, message, resolved, ambiguous, checkDeferred } = entry
-          return { attemptId, bootId, clickBootId, status, message, resolved, ambiguous, checkDeferred, retryPending: Boolean(entry.retryTimer) }
+          const { attemptId, bootId, clickBootId, status, message, resolved, ambiguous, checkDeferred, startedAt, deadlineAt, retryDueAt, retries } = entry
+          return { attemptId, bootId, clickBootId, status, message, resolved, ambiguous, checkDeferred, startedAt, deadlineAt, retryDueAt, retries, retryPending: Boolean(entry.retryTimer) }
         },
       }
     }

@@ -504,7 +504,7 @@ says so and the user decides.
 - **Attempt id.** Each click on **Extract** makes an opaque id (`crypto.randomUUID()`).
   `extractBibliography(filename, { corpusId, attemptId })` (`frontend/src/lib/api.js:293`) sends it
   in the body. The route (`app.js:4477`) accepts `attemptId` when it is a string (checked first)
-  matching `^[A-Za-z0-9_-]{8,64}$`; else `400 { error: 'Invalid attemptId' }`. An absent id is
+  matching `^[A-Za-z0-9_-]{8,64}$`; else `400 { error: 'Invalid attemptId', boot_id }`. An absent id is
   allowed and means none (old clients; such runs get no attempt entry). The structured `started`
   and `done` events (`sendEvent`, `:4532`, `:4552`) carry `attempt_id`. Text log lines are
   unchanged.
@@ -529,7 +529,7 @@ says so and the user decides.
 - **Replay window (controller ruling, pre-flight 5).** `REPLAY_WINDOW = 1 h`. A terminal entry is
   kept until `endedAt + REPLAY_WINDOW`. Eviction removes only expired terminal entries. The cap is
   1,000 entries; if, after removing expired entries, the map is full of active or unexpired
-  entries, a new attempt answers `429 { error: 'Too many extractions in progress' }` before
+  entries, a new attempt answers `429 { error: 'Too many extractions in progress', boot_id }` before
   enqueue (backpressure). So within one process, a replay of any id inside the window finds its
   entry. A restart empties the map (and kills running extractions); the boot id tells the client.
 - **Request order (controller ruling, pre-flight 5).** Authorization runs on every request, replay
@@ -539,7 +539,7 @@ says so and the user decides.
   - **known id, same corpus and file:** never enqueue again; answer
     `202 { attempt_id, state, boot_id }` with the current state (a replay; no `corpora/` init, path
     check, existence check or `readdir`);
-  - **known id, other corpus or file:** `409 { error: 'attemptId already used' }`, nothing enqueued;
+  - **known id, other corpus or file:** `409 { error: 'attemptId already used', boot_id }`, nothing enqueued;
   - **new id:** the D7 steps (`corpora/` init, path checks, reuse selection, existence and
     `readdir`), then, in one synchronous step with the capacity check, insert `{ state: 'queued' }`
     and enqueue; answer `202 { attempt_id, state: 'queued', boot_id }`.

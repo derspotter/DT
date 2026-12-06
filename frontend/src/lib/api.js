@@ -153,18 +153,8 @@ export async function login({ username, password }) {
   })
 }
 
-// The server process's boot id as of the latest /api/auth/me answer; an
-// Extract click snapshots it (FE-73).
-let knownBootId = ''
-
-export function getKnownBootId() {
-  return knownBootId
-}
-
 export async function fetchMe() {
-  const payload = await requestJson('/api/auth/me', { errorMessage: 'Failed to load user' })
-  if (typeof payload?.boot_id === 'string') knownBootId = payload.boot_id
-  return payload
+  return requestJson('/api/auth/me', { errorMessage: 'Failed to load user' })
 }
 
 export async function requestPasswordReset(email) {

@@ -1306,7 +1306,10 @@ test('a sign-in abandoned by a sign-out does not suppress the next session\'s ex
   const aliceConfig = deferred()
   let aliceConfigSeen = false
   let bobExpired = false
-  await mockLogSocket(page)
+  let sockets = 0
+  // Alice's sign-in never reaches its socket (it is held, then abandoned):
+  // the only socket is the one Bob's sign-in opens as its last step.
+  await mockLogSocket(page, () => { sockets += 1 })
   await page.route('**/api/**', async (route) => {
     const request = route.request()
     const path = new URL(request.url()).pathname
@@ -1335,6 +1338,10 @@ test('a sign-in abandoned by a sign-out does not suppress the next session\'s ex
   await logIn(page, 'bob')
   await expect(page.getByTestId('seed-panel')).toBeVisible()
   await expect(page.getByTestId('auth-user')).toHaveText('bob')
+  // Bob's startup is over (his loads answered, his socket opened, his sign-in
+  // gave the form back) before his token expires; Alice's request stays held.
+  await expect.poll(() => sockets).toBe(1)
+  expect(aliceConfigSeen).toBe(true)
 
   bobExpired = true
   await page.evaluate(() => window.dispatchEvent(new Event('focus')))

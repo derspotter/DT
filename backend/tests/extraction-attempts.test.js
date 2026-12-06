@@ -91,7 +91,9 @@ describe('/api/extract-bibliography attempts (FE-73)', () => {
       await new Promise((resolve) => setTimeout(resolve, 20))
     }
   }
-  const tick = () => new Promise((resolve) => setTimeout(resolve, 50))
+  const pageCountsFor = (filename) => fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean)
+    .map((line) => JSON.parse(line))
+    .filter((entry) => entry.script === 'pdf_page_count.py' && entry.args[0].endsWith(filename))
 
   // One app with its own captured events; `cap` defaults to the production 1000.
   const makeApp = (extractionAttempts = {}) => {
@@ -126,6 +128,18 @@ describe('/api/extract-bibliography attempts (FE-73)', () => {
       .set('Authorization', `Bearer ${tokens[who]}`)
   let idCounter = 0
   const newId = () => `attempt-${String(++idCounter).padStart(4, '0')}`
+  // A checkpoint instead of a fixed wait: runs one more extraction in the
+  // corpus and waits for its done event. The queue is FIFO per corpus, so any
+  // run a refused request had enqueued there would have started before it.
+  const drain = async ({ app, ofAttempt }, corpusId = ids.one, who = 'owner') => {
+    const sentinel = stage(who)
+    release(sentinel.filename)
+    const sentinelId = newId()
+    const res = await post(app, sentinel.filename, { corpusId, attemptId: sentinelId }, who)
+    expect(res.status).toBe(202)
+    await waitFor(() => ofAttempt(sentinelId, 'done').length === 1, 'sentinel done')
+    return sentinelId
+  }
 
   beforeAll(async () => {
     for (const method of ['log', 'warn', 'error']) silenced.push(jest.spyOn(console, method).mockImplementation(() => {}))
@@ -197,8 +211,8 @@ describe('/api/extract-bibliography attempts (FE-73)', () => {
     release(filename)
     const res = await post(app, filename, { corpusId: ids.one, attemptId })
     expect(res.status).toBe(202)
-    expect(res.body).toMatchObject({ attempt_id: attemptId, state: 'queued' })
     const bootId = res.body.boot_id
+    expect(res.body).toEqual({ attempt_id: attemptId, state: 'queued', boot_id: bootId })
     expect(typeof bootId).toBe('string')
     expect(bootId.length).toBeGreaterThan(8)
     await waitFor(() => ofAttempt(attemptId, 'done').length === 1, 'done event')
@@ -219,20 +233,24 @@ describe('/api/extract-bibliography attempts (FE-73)', () => {
     expect(otherMe.body.boot_id).not.toBe(bootId)
   }, 15_000)
 
-  test('an invalid or non-string attemptId answers 400 and starts nothing', async () => {
-    const { app, events } = makeApp()
+  test('an invalid, null or non-string attemptId answers 400 and starts nothing', async () => {
+    const harness = makeApp()
+    const { app, events } = harness
     const { filename } = stage()
     release(filename)
-    for (const attemptId of ['short', 'has space here', 'x'.repeat(65), 12345678, ['attempt-array-1'], { id: 'attempt-obj-1' }]) {
+    const bootId = (await request(app).get('/api/auth/me').set('Authorization', `Bearer ${tokens.owner}`)).body.boot_id
+    for (const attemptId of ['short', 'has space here', 'x'.repeat(65), null, 12345678, ['attempt-array-1'], { id: 'attempt-obj-1' }]) {
       const res = await post(app, filename, { corpusId: ids.one, attemptId })
-      expect([res.status, res.body]).toEqual([400, { error: 'Invalid attemptId' }])
+      expect([res.status, res.body]).toEqual([400, { error: 'Invalid attemptId', boot_id: bootId }])
     }
-    await tick()
-    expect(events).toEqual([])
+    const sentinelId = await drain(harness)
+    expect(events.every(({ event }) => event.attempt_id === sentinelId)).toBe(true)
+    expect(pageCountsFor(filename)).toEqual([])
   })
 
   test('the same id, corpus and file replays the current state with one run; another file answers 409', async () => {
-    const { app, ofAttempt } = makeApp()
+    const harness = makeApp()
+    const { app, ofAttempt } = harness
     const blocker = stage()
     const target = stage()
     const other = stage()
@@ -253,19 +271,18 @@ describe('/api/extract-bibliography attempts (FE-73)', () => {
     expect((await replay()).body).toEqual({ attempt_id: attemptId, state: 'running', boot_id: bootId })
 
     const conflict = await post(app, other.filename, { corpusId: ids.one, attemptId })
-    expect([conflict.status, conflict.body]).toEqual([409, { error: 'attemptId already used' }])
+    expect([conflict.status, conflict.body]).toEqual([409, { error: 'attemptId already used', boot_id: bootId }])
     const otherCorpus = await post(app, target.filename, { corpusId: ids.two, attemptId })
-    expect([otherCorpus.status, otherCorpus.body]).toEqual([409, { error: 'attemptId already used' }])
+    expect([otherCorpus.status, otherCorpus.body]).toEqual([409, { error: 'attemptId already used', boot_id: bootId }])
 
     release(target.filename)
     await waitFor(() => ofAttempt(attemptId, 'done').length === 1, 'target done')
     expect((await replay()).body).toEqual({ attempt_id: attemptId, state: 'failed', boot_id: bootId })
-    await tick()
+    await drain(harness, ids.one)
+    await drain(harness, ids.two)
     expect(ofAttempt(attemptId, 'started')).toHaveLength(1)
-    const pageCounts = fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean)
-      .map((line) => JSON.parse(line))
-      .filter((entry) => entry.script === 'pdf_page_count.py' && entry.args[0].endsWith(target.filename))
-    expect(pageCounts).toHaveLength(1)
+    expect(pageCountsFor(target.filename)).toHaveLength(1)
+    expect(pageCountsFor(other.filename)).toEqual([])
   }, 20_000)
 
   test("a second user's same id is a separate attempt", async () => {
@@ -283,7 +300,8 @@ describe('/api/extract-bibliography attempts (FE-73)', () => {
   }, 15_000)
 
   test('a replay skips the filesystem; a new id for the same gone file answers 404; lost write access answers 403', async () => {
-    const { app, ofAttempt } = makeApp()
+    const harness = makeApp()
+    const { app, ofAttempt } = harness
     const { filename, baseName } = stage('other')
     release(filename)
     const attemptId = newId()
@@ -305,12 +323,13 @@ describe('/api/extract-bibliography attempts (FE-73)', () => {
     } finally {
       withDb((db) => db.prepare("UPDATE user_corpora SET role = 'editor' WHERE user_id = ? AND corpus_id = ?").run(ids.other, ids.one))
     }
-    await tick()
+    await drain(harness, ids.one, 'other')
     expect(ofAttempt(attemptId, 'started')).toHaveLength(1)
   }, 15_000)
 
   test('a retry from an earlier process answers 412 boot_changed and starts nothing, not even corpora/', async () => {
-    const { app, events } = makeApp()
+    const harness = makeApp()
+    const { app, events } = harness
     const { filename } = stage()
     release(filename)
     fs.rmSync(path.join(bibDir, 'corpora'), { recursive: true, force: true })
@@ -320,10 +339,12 @@ describe('/api/extract-bibliography attempts (FE-73)', () => {
     expect(res.body).toMatchObject({ error: 'Server restarted', code: 'boot_changed' })
     const me = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${tokens.owner}`)
     expect(res.body.boot_id).toBe(me.body.boot_id)
-    await tick()
-    expect(events).toEqual([])
+    // Checked before the sentinel run, which creates corpora/ itself.
     expect(fs.existsSync(path.join(bibDir, 'corpora'))).toBe(false)
     expect((await status(app, attemptId)).body).toEqual({ state: 'unknown', boot_id: me.body.boot_id })
+    const sentinelId = await drain(harness)
+    expect(events.every(({ event }) => event.attempt_id === sentinelId)).toBe(true)
+    expect(pageCountsFor(filename)).toEqual([])
   })
 
   test('cap pressure: a full map of live entries answers 429; an expired terminal entry is evicted', async () => {
@@ -346,16 +367,14 @@ describe('/api/extract-bibliography attempts (FE-73)', () => {
     expect((await status(app, id2)).body.state).toBe('running')
     expect((await status(app, id3)).body.state).toBe('running')
 
+    release(four.filename)
     const full = await post(app, four.filename, { corpusId: ids.one, attemptId: newId() })
-    expect([full.status, full.body]).toEqual([429, { error: 'Too many extractions in progress' }])
+    expect([full.status, full.body]).toEqual([429, { error: 'Too many extractions in progress', boot_id: full.body.boot_id }])
+    expect(typeof full.body.boot_id).toBe('string')
     const replay1 = await post(app, one.filename, { corpusId: ids.one, attemptId: id1 })
     expect([replay1.status, replay1.body.state]).toEqual([202, 'failed'])
-    await tick()
-    expect(ofAttempt(id1, 'started')).toHaveLength(1)
-    expect(fs.readFileSync(logPath, 'utf8').includes(four.filename)).toBe(false)
 
     clock.t += HOUR + 1
-    release(four.filename)
     const id4 = newId()
     const accepted = await post(app, four.filename, { corpusId: ids.one, attemptId: id4 })
     expect([accepted.status, accepted.body.state]).toEqual([202, 'queued'])
@@ -366,6 +385,34 @@ describe('/api/extract-bibliography attempts (FE-73)', () => {
     release(two.filename)
     release(three.filename)
     await waitFor(() => [id2, id3, id4].every((id) => ofAttempt(id, 'done').length === 1), 'remaining runs done')
+    // Corpus one's queue is FIFO: a run the 429 had enqueued, or a second run
+    // of the replayed attempt 1, would have shown before attempt 4's.
+    expect(ofAttempt(id1, 'started')).toHaveLength(1)
+    expect(pageCountsFor(four.filename)).toHaveLength(1)
+  }, 20_000)
+
+  test("per-user limit: one user's live entries answer 429 without exhausting the cap for another", async () => {
+    const harness = makeApp({ cap: 4, perUser: 2 })
+    const { app, ofAttempt } = harness
+    const mine = [stage(), stage(), stage()]
+    for (const { filename } of mine) release(filename)
+    const myIds = [newId(), newId()]
+    for (let i = 0; i < 2; i += 1) {
+      expect((await post(app, mine[i].filename, { corpusId: ids.one, attemptId: myIds[i] })).status).toBe(202)
+    }
+    await waitFor(() => myIds.every((id) => ofAttempt(id, 'done').length === 1), 'own runs done')
+    // Both terminal but inside the replay window: still live for the limit.
+    const third = await post(app, mine[2].filename, { corpusId: ids.one, attemptId: newId() })
+    expect([third.status, third.body.error]).toEqual([429, 'Too many extractions in progress'])
+    const theirs = [stage('other'), stage('other')]
+    for (const { filename } of theirs) release(filename)
+    const theirIds = [newId(), newId()]
+    for (let i = 0; i < 2; i += 1) {
+      const res = await post(app, theirs[i].filename, { corpusId: ids.one, attemptId: theirIds[i] }, 'other')
+      expect([res.status, res.body.state]).toEqual([202, 'queued'])
+    }
+    await waitFor(() => theirIds.every((id) => ofAttempt(id, 'done').length === 1), 'their runs done')
+    expect(pageCountsFor(mine[2].filename)).toEqual([])
   }, 20_000)
 
   test('the status endpoint: queued, running, failed for a zero-yield run; unknown for another user and an unknown id', async () => {

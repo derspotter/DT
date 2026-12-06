@@ -2992,13 +2992,23 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
   // userId:attemptId -> { corpusId, filename, state, at, endedAt }. A terminal
   // entry is kept for the replay window; only expired terminal entries are
   // evicted, and a map full of live ones answers 429 before enqueue.
+  // `perUser` bounds one user's live entries (active or unexpired
+  // terminal), so one user cannot fill the global cap for everyone.
   const {
     cap: attemptCap = 1000,
+    perUser: attemptPerUser = 20,
     replayWindowMs: attemptReplayWindowMs = 3_600_000,
     now: attemptNow = Date.now,
   } = extractionAttempts;
   const attempts = new Map();
-  const attemptKey = (user, attemptId) => `${user?.id ?? ''}:${attemptId}`;
+  const attemptUserPrefix = (user) => `${user?.id ?? ''}:`;
+  const attemptKey = (user, attemptId) => `${attemptUserPrefix(user)}${attemptId}`;
+  const userAttemptCount = (user) => {
+    const prefix = attemptUserPrefix(user);
+    let count = 0;
+    for (const key of attempts.keys()) if (key.startsWith(prefix)) count += 1;
+    return count;
+  };
   const evictExpiredAttempts = () => {
     const now = attemptNow();
     for (const [key, entry] of attempts) {
@@ -4652,21 +4662,24 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
     // substring — that would 400 legitimate names like "paper..v2.pdf".
     const corpusId = req.corpusId;
     const corpusTag = String(corpusId || 'none');
-    // FE-73: an optional attempt id (absent for old clients: no entry), then
-    // a retry's expected boot id, both before any lookup or filesystem work.
-    const { attemptId = null, expectedBootId } = req.body || {};
-    if (attemptId !== null && (typeof attemptId !== 'string' || !EXTRACTION_ATTEMPT_ID_RE.test(attemptId))) {
-      return res.status(400).json({ error: 'Invalid attemptId' });
+    // An unscoped run (stub mode) keeps a null corpus on the wire.
+    const eventCorpusId = corpusId === null || corpusId === undefined || !Number.isFinite(Number(corpusId)) ? null : Number(corpusId);
+    // FE-73: an optional attempt id (omitted by old clients: no entry; any
+    // other non-matching value, null included, is refused), then a retry's
+    // expected boot id, both before any lookup or filesystem work.
+    const { attemptId, expectedBootId } = req.body || {};
+    if (attemptId !== undefined && (typeof attemptId !== 'string' || !EXTRACTION_ATTEMPT_ID_RE.test(attemptId))) {
+      return res.status(400).json({ error: 'Invalid attemptId', boot_id: bootId });
     }
     if (expectedBootId !== undefined && expectedBootId !== bootId) {
       return res.status(412).json({ error: 'Server restarted', code: 'boot_changed', boot_id: bootId });
     }
     if (!filename || filename.includes('/') || filename.includes('\\')) {
-      return res.status(400).json({ error: 'Invalid filename' });
+      return res.status(400).json({ error: 'Invalid filename', boot_id: bootId });
     }
     const inputPdfPath = path.join(UPLOADS_DIR, filename);
     if (!ensureInsideDirectory(UPLOADS_DIR, inputPdfPath)) {
-      return res.status(400).json({ error: 'Invalid filename' });
+      return res.status(400).json({ error: 'Invalid filename', boot_id: bootId });
     }
     // 404, not 403: the answer does not confirm another user's file.
     try {
@@ -4684,7 +4697,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
     const known = attemptMapKey ? attempts.get(attemptMapKey) : null;
     if (known) {
       if (String(known.corpusId) !== String(corpusId) || known.filename !== filename) {
-        return res.status(409).json({ error: 'attemptId already used' });
+        return res.status(409).json({ error: 'attemptId already used', boot_id: bootId });
       }
       return res.status(202).json({ attempt_id: attemptId, state: known.state, boot_id: bootId });
     }
@@ -4758,8 +4771,8 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
     let attempt = null;
     if (attemptMapKey) {
       evictExpiredAttempts();
-      if (attempts.size >= attemptCap) {
-        return res.status(429).json({ error: 'Too many extractions in progress' });
+      if (attempts.size >= attemptCap || userAttemptCount(req.user) >= attemptPerUser) {
+        return res.status(429).json({ error: 'Too many extractions in progress', boot_id: bootId });
       }
       attempt = { corpusId, filename, state: 'queued', at: attemptNow(), endedAt: null };
       attempts.set(attemptMapKey, attempt);
@@ -4784,7 +4797,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
           sendEvent({
             kind: 'extraction',
             event: 'started',
-            corpus_id: Number.isFinite(Number(corpusId)) ? Number(corpusId) : null,
+            corpus_id: eventCorpusId,
             base_name: baseName,
             filename,
             ...attemptFields,
@@ -4809,7 +4822,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
           sendEvent({
             kind: 'extraction',
             event: 'done',
-            corpus_id: Number.isFinite(Number(corpusId)) ? Number(corpusId) : null,
+            corpus_id: eventCorpusId,
             base_name: baseName,
             filename,
             status,
@@ -5208,17 +5221,21 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
       });
     });
 
+    // An attempt's reply is D8's: the task starts after it (its started
+    // event says so). A request without an attempt id keeps today's reply.
+    if (attempt) {
+      res.status(202).json({ attempt_id: attemptId, state: 'queued', boot_id: bootId });
+      return;
+    }
     res.status(202).json({
       message: queueState.queued
         ? 'Bibliography extraction queued.'
         : inputExists
           ? 'Bibliography extraction process started.'
           : 'Bibliography parsing started (reusing previously extracted reference pages).',
-      // The task starts after this reply; its started event says so.
-      state: attempt ? 'queued' : queueState.queued ? 'queued' : 'started',
+      state: queueState.queued ? 'queued' : 'started',
       queued: queueState.queued,
       queue_position: queueState.queuePosition,
-      ...attemptFields,
       boot_id: bootId,
     });
   });

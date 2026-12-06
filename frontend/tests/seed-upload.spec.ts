@@ -388,9 +388,12 @@ const A_KEY = 'rag-feeder:uploads:11:1'
 const B_KEY = 'rag-feeder:uploads:11:2'
 
 type Held = { release: () => void; seq: number }
-// One extraction POST: held at `gate`; `abort` loses the request ('request',
-// nothing started) or the reply ('reply', the run exists); `status` answers
-// an error instead of the routed server; `body` overrides the 202 body.
+// One extraction POST. `abort: 'request'` loses the request (nothing
+// started); `status` answers that error instead of the routed server; else
+// the routed server accepts the attempt first and then, after `gate`,
+// answers it (`body` overrides the 202 body) or loses the reply
+// (`abort: 'reply'`: the run exists). `abortAll` loses every request that
+// has no step.
 type ExtractStep = { gate?: Promise<void>; abort?: 'request' | 'reply'; status?: number; body?: unknown }
 type StatusStep = { gate?: Promise<void>; body?: unknown }
 type ExtractBody = { corpusId?: number; attemptId?: string; expectedBootId?: string }
@@ -405,6 +408,8 @@ async function bootCorpora(page: import('@playwright/test').Page, { clock = fals
     // Per extraction POST, in order; once empty, the routed server answers.
     extractSteps: [] as ExtractStep[],
     abortAll: false,
+    // Appended to stored upload names (a name the server keeps as is).
+    storedSuffix: '',
     statusSteps: [] as StatusStep[],
     statusCalls: [] as string[],
     // The routed server's attempts: id -> queued | running | success | failed.
@@ -423,6 +428,12 @@ async function bootCorpora(page: import('@playwright/test').Page, { clock = fals
     if (!window.sessionStorage.getItem('booted')) {
       window.sessionStorage.setItem('booted', '1')
       window.localStorage.setItem('rag_feeder_token', 'alice-token')
+    }
+    // `window.__dtFailKey`: writes to that key throw (a full storage).
+    const real = Storage.prototype.setItem
+    Storage.prototype.setItem = function (k: string, v: string) {
+      if (k === (window as any).__dtFailKey) throw new DOMException('full', 'QuotaExceededError')
+      return real.call(this, k, v)
     }
   })
   await trackFetches(page)
@@ -458,7 +469,7 @@ async function bootCorpora(page: import('@playwright/test').Page, { clock = fals
     if (path === '/api/process_pdf') {
       if (state.uploadGate) await state.uploadGate
       const name = (request.postDataBuffer()?.toString('latin1').match(/filename="([^"]+)"/) || [])[1] || 'upload'
-      return fulfil(route, { message: 'File uploaded successfully.', filename: `stored-${name}` })
+      return fulfil(route, { message: 'File uploaded successfully.', filename: `stored-${name}${state.storedSuffix}` })
     }
     if (path === '/api/ingest/import-seed') {
       state.importBodies.push(request.postDataJSON())
@@ -474,16 +485,22 @@ async function bootCorpora(page: import('@playwright/test').Page, { clock = fals
       const body = (request.postDataJSON() || {}) as ExtractBody
       state.extractBodies.push(body)
       const step = state.extractSteps.shift()
-      if (step?.gate) await step.gate
-      if (state.abortAll || step?.abort === 'request') return route.abort()
-      if (step?.status !== undefined) return fulfil(route, step.body ?? { error: 'Refused' }, step.status)
+      if (step?.abort === 'request' || (!step && state.abortAll)) {
+        if (step?.gate) await step.gate
+        return route.abort()
+      }
+      if (step?.status !== undefined) {
+        if (step.gate) await step.gate
+        return fulfil(route, step.body ?? { error: 'Refused' }, step.status)
+      }
       if (body.expectedBootId !== undefined && body.expectedBootId !== state.bootId) {
         return fulfil(route, { error: 'Server restarted', code: 'boot_changed', boot_id: state.bootId }, 412)
       }
       const attemptId = String(body.attemptId)
       if (!state.runs.has(attemptId)) state.runs.set(attemptId, 'queued')
+      if (step?.gate) await step.gate
       if (step?.abort === 'reply') return route.abort()
-      return fulfil(route, step?.body ?? { attempt_id: attemptId, state: state.runs.get(attemptId), boot_id: state.bootId }, 202)
+      return fulfil(route, step?.body ?? { attempt_id: attemptId, state: state.runs.get(attemptId) ?? 'unknown', boot_id: state.bootId }, 202)
     }
     return mockApi(route)
   })
@@ -541,7 +558,10 @@ function deferred() {
   return { promise, resolve }
 }
 
-type Entry = { attemptId: string; bootId: string; clickBootId: string; status: string; message: string; resolved: boolean; retryPending: boolean } | null
+type Entry = {
+  attemptId: string; bootId: string; clickBootId: string; status: string; message: string; resolved: boolean
+  startedAt: number; deadlineAt: number; retryDueAt: number; retries: number; retryPending: boolean
+} | null
 const entryOf = (page: import('@playwright/test').Page, key: string): Promise<Entry> =>
   page.evaluate((k) => (window as any).__dtExtraction.entry(k), key)
 const applyStatus = (page: import('@playwright/test').Page, key: string, reply: unknown) =>
@@ -800,10 +820,13 @@ test('a scheduled retry is cancelled by sign-out', async ({ page }) => {
 test('a retry answered 412 boot_changed: outcome unknown, no more POSTs, no status GET', async ({ page }) => {
   const state = await bootCorpora(page, { clock: true })
   await uploadPdfRow(page)
-  state.extractSteps.push({ abort: 'request' })
+  // The run is accepted, its reply lost.
+  state.extractSteps.push({ abort: 'reply' })
   const attemptId = await clickExtract(page, state)
-  // The server restarts before the retry.
+  expect([...state.runs.keys()]).toEqual([attemptId])
+  // The server restarts before the retry: the run and the map are gone.
   state.bootId = 'boot-2'
+  state.runs.clear()
   await fireRetry(page, KEY())
   await expect.poll(() => state.extractBodies.length).toBe(2)
   expect(state.extractBodies[1]).toEqual({ corpusId: 1, attemptId, expectedBootId: 'boot-1' })
@@ -815,27 +838,95 @@ test('a retry answered 412 boot_changed: outcome unknown, no more POSTs, no stat
   expect(state.runs.size).toBe(0)
 })
 
-test('ten minutes of aborted POSTs: outcome unknown, no more POSTs, no status GET', async ({ page }) => {
+const pageNow = (page: import('@playwright/test').Page) => page.evaluate(() => Date.now())
+// Every POST sent so far has failed and been handled (each failure counts one
+// toward the entry's retries, whether or not a retry is still scheduled).
+async function failuresHandled(page: import('@playwright/test').Page) {
+  await expect.poll(async () =>
+    (await entryOf(page, KEY()))?.retries === (await fetchStats(page, EXTRACT_POST)).calls
+  ).toBe(true)
+}
+
+// With the page clock paused, nothing moves unless the test runs it, so a
+// retry is sent exactly at its due time (the request is made synchronously
+// inside the timer).
+test('retries go out after exactly 2 s, 5 s, 10 s, then every 30 s; at ten minutes the row is outcome unknown', async ({ page }) => {
   const state = await bootCorpora(page, { clock: true })
   await uploadPdfRow(page)
   state.abortAll = true
+  await page.clock.pauseAt((await pageNow(page)) + 1000)
   const attemptId = await clickExtract(page, state)
-  for (let round = 0; round < 40; round += 1) {
-    await expect.poll(async () => {
-      const entry = await entryOf(page, KEY())
-      return entry?.status === 'unknown' || entry?.retryPending
-    }).toBe(true)
-    if ((await entryOf(page, KEY()))?.status === 'unknown') break
-    await page.clock.fastForward(30_000)
+  await failuresHandled(page)
+  const { startedAt, deadlineAt } = (await entryOf(page, KEY()))!
+  expect(await pageNow(page)).toBe(startedAt)
+  expect(deadlineAt - startedAt).toBe(600_000)
+  const posts = async () => (await fetchStats(page, EXTRACT_POST)).calls
+  for (const delay of [2_000, 5_000, 10_000, 30_000, 30_000]) {
+    const before = await posts()
+    await page.clock.runFor(delay - 1)
+    expect(await posts()).toBe(before)
+    await page.clock.runFor(1)
+    expect(await posts()).toBe(before + 1)
+    await failuresHandled(page)
   }
+  // The remaining 30 s retries, one at a time, until none fits before the
+  // deadline.
+  for (;;) {
+    const entry = (await entryOf(page, KEY()))!
+    if (!entry.retryPending) break
+    expect(entry.retryDueAt - (await pageNow(page))).toBe(30_000)
+    await page.clock.runFor(30_000)
+    await failuresHandled(page)
+  }
+  // The deadline is absolute: outcome unknown at ten minutes exactly.
+  await page.clock.runFor(deadlineAt - (await pageNow(page)) - 1)
+  expect((await entryOf(page, KEY()))?.status).toBe('extracting')
+  await page.clock.runFor(1)
+  expect((await entryOf(page, KEY()))?.status).toBe('unknown')
+  const sent = await posts()
+  expect(new Set(state.extractBodies.map((body) => body.attemptId))).toEqual(new Set([attemptId]))
+  await page.clock.runFor(60_000)
+  expect(await posts()).toBe(sent)
+  expect((await fetchStats(page, STATUS)).calls).toBe(0)
   await expect(uploadRow(page, 'paper.pdf')).toContainText(UNKNOWN)
   await expect(extractButton(page)).toBeEnabled()
-  const posts = (await fetchStats(page, EXTRACT_POST)).calls
-  expect(posts).toBeGreaterThan(5)
-  expect(new Set(state.extractBodies.map((body) => body.attemptId))).toEqual(new Set([attemptId]))
-  await page.clock.fastForward(60_000)
-  expect((await fetchStats(page, EXTRACT_POST)).calls).toBe(posts)
-  expect((await fetchStats(page, STATUS)).calls).toBe(0)
+})
+
+test('a retry in flight at the ten-minute deadline: outcome unknown at once, its late 202 is ignored', async ({ page }) => {
+  const held = deferred()
+  const never = deferred()
+  const state = await bootCorpora(page, { clock: true })
+  await uploadPdfRow(page)
+  state.abortAll = true
+  // The first POST hangs until the client's 8 s timeout, which shifts the
+  // retries (P+10 s, +15 s, +25 s, then every 30 s) so that one is sent at
+  // P+595 s, inside the client's timeout when the deadline passes.
+  state.extractSteps.push({ gate: never.promise, abort: 'request' })
+  await page.clock.pauseAt((await pageNow(page)) + 1000)
+  await clickExtract(page, state)
+  await page.clock.runFor(8_000)
+  for (;;) {
+    await failuresHandled(page)
+    const entry = (await entryOf(page, KEY()))!
+    expect(entry.retryPending).toBe(true)
+    const last = entry.retryDueAt > entry.deadlineAt - 8_000
+    if (last) state.extractSteps.push({ gate: held.promise })
+    const before = (await fetchStats(page, EXTRACT_POST)).calls
+    await page.clock.runFor(entry.retryDueAt - (await pageNow(page)))
+    expect((await fetchStats(page, EXTRACT_POST)).calls).toBe(before + 1)
+    if (last) break
+  }
+  const { deadlineAt } = (await entryOf(page, KEY()))!
+  await page.clock.runFor(deadlineAt - (await pageNow(page)))
+  expect((await entryOf(page, KEY()))?.status).toBe('unknown')
+  await expect(uploadRow(page, 'paper.pdf')).toContainText(UNKNOWN)
+  await expect(extractButton(page)).toBeEnabled()
+  await page.clock.resume()
+  const reads = (await fetchStats(page, EXTRACT_POST)).reads
+  held.resolve()
+  await afterBodyRead(page, EXTRACT_POST, reads)
+  expect((await entryOf(page, KEY()))?.status).toBe('unknown')
+  await expect(uploadRow(page, 'paper.pdf')).toContainText(UNKNOWN)
 })
 
 for (const [label, reply, outcome] of [
@@ -868,11 +959,15 @@ test('a lost first reply and a switch whose /me has a new boot id: the retry sen
   const lost = deferred()
   const state = await bootCorpora(page, { clock: true })
   await uploadPdfRow(page)
-  state.extractSteps.push({ gate: lost.promise, abort: 'request' })
+  // Accepted at once; its reply is held, then lost.
+  state.extractSteps.push({ gate: lost.promise, abort: 'reply' })
   const attemptId = await clickExtract(page, state)
+  await expect.poll(() => [...state.runs.keys()]).toEqual([attemptId])
   expect((await entryOf(page, KEY()))?.clickBootId).toBe('boot-1')
-  // The server restarts; the switch's /me already carries the new boot id.
+  // The server restarts (the run dies with it); the switch's /me already
+  // carries the new boot id.
   state.bootId = 'boot-2'
+  state.runs.clear()
   await switchAndCommit(page, state, '2')
   lost.resolve()
   await fireRetry(page, KEY())
@@ -940,6 +1035,7 @@ test('a done before its 202 keeps the terminal state', async ({ page }) => {
 
 for (const [label, serverState, shown] of [
   ['failed shows Extraction failed', 'failed', 'Extraction failed'],
+  ['success shows Extraction complete', 'success', 'Extraction complete'],
   ['unknown shows outcome unknown', 'unknown', UNKNOWN],
 ] as [string, string, string][]) {
   test(`with A's done missed, returning to A checks the status once: ${label}; B's saved rows are untouched`, async ({ page }) => {
@@ -960,9 +1056,10 @@ for (const [label, serverState, shown] of [
     await switchAndCommit(page, state, '1')
     await expect.poll(() => state.statusCalls).toEqual([attemptId])
     await expect(uploadRow(page, 'paper.pdf')).toContainText(shown)
-    if (serverState === 'failed') {
+    if (serverState !== 'unknown') {
+      const status = serverState === 'success' ? 'extracted' : 'failed'
       expect(JSON.parse((await savedRows(page, A_KEY))!)).toEqual([
-        expect.objectContaining({ backendFilename: 'stored-paper.pdf', status: 'failed', message: 'Extraction failed' }),
+        expect.objectContaining({ backendFilename: 'stored-paper.pdf', status, message: shown }),
       ])
     }
     await switchAndCommit(page, state, '2')
@@ -1025,4 +1122,96 @@ test("A's done does not touch B's row of the same name, and a text done line cha
   await expect(rowStatus(page)).toHaveText('extracting')
   await expect(uploadRow(page, 'paper.pdf')).toContainText('Extracting bibliography')
   expect(await savedRows(page, B_KEY)).toBe(bSaved)
+})
+
+test('a reconnect alone runs the status check of an acknowledged attempt', async ({ page }) => {
+  const state = await bootCorpora(page)
+  await uploadPdfRow(page)
+  const attemptId = await clickExtract(page, state)
+  await settleExtractReplies(page)
+  expect(await entryOf(page, KEY())).toMatchObject({ status: 'queued', resolved: true })
+  // The run fails while the socket is down; its done event is lost.
+  state.runs.set(attemptId, 'failed')
+  state.socket!.close({ code: 4000, reason: 'transient' })
+  await expect.poll(() => state.connects, { timeout: 8000 }).toBe(2)
+  await expect.poll(() => state.statusCalls).toEqual([attemptId])
+  await settleReads(page, STATUS)
+  await expect(uploadRow(page, 'paper.pdf')).toContainText('Extraction failed')
+  await expect(rowStatus(page)).toHaveText('failed')
+})
+
+test('only the newest status GET of an attempt applies: an older unknown after a newer running changes nothing', async ({ page }) => {
+  const older = deferred()
+  const state = await bootCorpora(page)
+  await uploadPdfRow(page)
+  await clickExtract(page, state)
+  await settleExtractReplies(page)
+  state.statusSteps.push({ gate: older.promise, body: { state: 'unknown', boot_id: 'boot-1' } }, { body: { state: 'running', boot_id: 'boot-1' } })
+  // The restore's GET is held; the reconnect's newer GET answers first.
+  await switchAndCommit(page, state, '2')
+  await switchAndCommit(page, state, '1')
+  await expect.poll(() => state.statusCalls.length).toBe(1)
+  state.socket!.close({ code: 4000, reason: 'transient' })
+  await expect.poll(() => state.statusCalls.length, { timeout: 8000 }).toBe(2)
+  await expect(rowStatus(page)).toHaveText('extracting')
+  const reads = (await fetchStats(page, STATUS)).reads
+  older.resolve()
+  await afterBodyRead(page, STATUS, reads)
+  await expect(rowStatus(page)).toHaveText('extracting')
+  await expect(extractButton(page)).toBeDisabled()
+})
+
+test("a 202 that echoes another attempt's id does not settle the row", async ({ page }) => {
+  const state = await bootCorpora(page)
+  await uploadPdfRow(page)
+  state.extractSteps.push({ body: { attempt_id: 'another-attempt-0001', state: 'failed', boot_id: 'boot-1' } })
+  await clickExtract(page, state)
+  await settleExtractReplies(page)
+  expect(await entryOf(page, KEY())).toMatchObject({ status: 'extracting', resolved: false })
+  await expect(uploadRow(page, 'paper.pdf')).toContainText('Submitting extraction request...')
+  await expect(extractButton(page)).toBeDisabled()
+})
+
+test('a stored name with a trailing space keeps its attempt across A→B→A and matches its events exactly', async ({ page }) => {
+  const reply = deferred()
+  const state = await bootCorpora(page)
+  state.storedSuffix = ' '
+  await uploadPdfRow(page)
+  state.extractSteps.push({ gate: reply.promise })
+  const attemptId = await clickExtract(page, state)
+  await switchAndCommit(page, state, '2')
+  await switchAndCommit(page, state, '1')
+  await expect(rowStatus(page)).toHaveText('extracting')
+  await expect(extractButton(page)).toBeDisabled()
+  reply.resolve()
+  await settleExtractReplies(page)
+  await expect(rowStatus(page)).toHaveText('queued')
+  // The same name without the space is another file: no change.
+  state.socket!.send(JSON.stringify({ kind: 'extraction', event: 'done', status: 'failed', corpus_id: 1, base_name: 'stored-paper', filename: 'stored-paper.pdf', attempt_id: attemptId }))
+  state.socket!.send(JSON.stringify({ kind: 'extraction', event: 'started', corpus_id: 1, base_name: 'stored-paper', filename: 'stored-paper.pdf ', attempt_id: attemptId }))
+  await expect(rowStatus(page)).toHaveText('extracting')
+  expect(state.extractBodies).toHaveLength(1)
+})
+
+test('a terminal result restored while its storage write fails stays in the session until it is saved', async ({ page }) => {
+  const state = await bootCorpora(page)
+  await uploadPdfRow(page)
+  const attemptId = await clickExtract(page, state)
+  await settleExtractReplies(page)
+  await switchAndCommit(page, state, '2')
+  // The run fails while B is shown.
+  sendFrame(state, { event: 'done', status: 'failed', attempt_id: attemptId })
+  await expect.poll(async () => (await entryOf(page, KEY()))?.status).toBe('failed')
+  await page.evaluate((key) => { (window as any).__dtFailKey = key }, A_KEY)
+  await switchAndCommit(page, state, '1')
+  await expect(uploadRow(page, 'paper.pdf')).toContainText('Extraction failed')
+  expect((await entryOf(page, KEY()))?.status).toBe('failed')
+  await page.evaluate(() => { (window as any).__dtFailKey = '' })
+  await switchAndCommit(page, state, '2')
+  await switchAndCommit(page, state, '1')
+  await expect(uploadRow(page, 'paper.pdf')).toContainText('Extraction failed')
+  expect(await entryOf(page, KEY())).toBeNull()
+  expect(JSON.parse((await savedRows(page, A_KEY))!)).toEqual([
+    expect.objectContaining({ backendFilename: 'stored-paper.pdf', status: 'failed', message: 'Extraction failed' }),
+  ])
 })
