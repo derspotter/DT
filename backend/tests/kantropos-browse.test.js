@@ -390,6 +390,39 @@ describe('Kantropos browse read path', () => {
     const flush = async (rounds = 20) => {
       for (let i = 0; i < rounds; i += 1) await new Promise((resolve) => setImmediate(resolve))
     }
+    // Yields (no timers) until cond() holds; fails instead of hanging.
+    const until = async (cond, label) => {
+      for (let i = 0; i < 5000; i += 1) {
+        if (cond()) return
+        await new Promise((resolve) => setImmediate(resolve))
+      }
+      throw new Error(`never reached: ${label}`)
+    }
+    const start = (req) => req.then((res) => res)
+    // Holds every fs.promises.stat until release(); records each call.
+    const gateStats = () => {
+      const realStat = fs.promises.stat.bind(fs.promises)
+      let open
+      const gate = new Promise((resolve) => {
+        open = resolve
+      })
+      const spy = jest.spyOn(fs.promises, 'stat').mockImplementation(async (...args) => {
+        await gate
+        return realStat(...args)
+      })
+      return { spy, release: () => open() }
+    }
+    // Counts the browse's pass-1 read: the last synchronous step before its probes.
+    const countPass1 = () => {
+      const db = app.authDb
+      const orig = db.prepare.bind(db)
+      const counter = { n: 0 }
+      jest.spyOn(db, 'prepare').mockImplementation((sql) => {
+        if (/SELECT w\.id, w\.file_path, cw\.corpus_id/.test(sql)) counter.n += 1
+        return orig(sql)
+      })
+      return counter
+    }
 
     test('counts stay exact and the probes are async, one per file', async () => {
       const statSync = jest.spyOn(fs, 'statSync')
@@ -409,11 +442,56 @@ describe('Kantropos browse read path', () => {
     })
 
     test('two concurrent browses share the probes', async () => {
-      const stat = statSpy()
-      const [a, b] = await Promise.all([browseC(), browseC()])
+      const pass1 = countPass1()
+      const { spy, release } = gateStats()
+      const first = start(browseC())
+      await until(() => probeCalls(spy) > 0, 'first browse probing')
+      const second = start(browseC())
+      // Both requests are in the probe phase while the first one's stats are held.
+      await until(() => pass1.n === 2, 'second browse probing')
+      release()
+      const [a, b] = await Promise.all([first, second])
       expect([a.status, b.status]).toEqual([200, 200])
       expect([a.body.summary.pending_items_count, b.body.summary.pending_items_count]).toEqual([24, 24])
-      expect(probeCalls(stat)).toBe(30)
+      expect(probeCalls(spy)).toBe(30)
+      const perPath = new Map()
+      for (const [arg] of spy.mock.calls) perPath.set(String(arg), (perPath.get(String(arg)) || 0) + 1)
+      for (const filePath of fx.probePaths) expect(perPath.get(filePath)).toBe(1)
+    })
+
+    test('an assignment change while probes are held cannot split the response', async () => {
+      const { spy, release } = gateStats()
+      const pending = start(browseC())
+      await until(() => probeCalls(spy) > 0, 'browse probing')
+      // The admin moves the probe corpus to another target mid-browse.
+      withDb((db) => db.prepare("UPDATE corpus_kantropos_assignments SET target_id = 'target-b' WHERE corpus_id = ?").run(fx.c4))
+      try {
+        release()
+        const res = await pending
+        expect(res.status).toBe(200)
+        const topLevel = res.body.assigned_corpora.map((c) => c.id)
+        const onTarget = res.body.target.assigned_corpora.map((c) => c.corpus_id)
+        expect(topLevel).toEqual([fx.c4])
+        expect(onTarget).toEqual(topLevel)
+        expect(res.body.target.assignment_count).toBe(1)
+        expect(res.body.summary.assigned_corpora_count).toBe(1)
+        expect(res.body.summary.pending_items_count).toBe(24)
+      } finally {
+        withDb((db) => db.prepare("UPDATE corpus_kantropos_assignments SET target_id = 'target-c' WHERE corpus_id = ?").run(fx.c4))
+      }
+    })
+
+    test('a warm browse makes no synchronous fs call', async () => {
+      await browseC()
+      const syncSpies = Object.keys(fs)
+        .filter((name) => name.endsWith('Sync') && typeof fs[name] === 'function')
+        .map((name) => [name, jest.spyOn(fs, name)])
+      const res = await browseC()
+      expect(res.status).toBe(200)
+      expect(res.body.summary.metadata_bib_exists).toBe(true)
+      expect(res.body.target.directory_exists).toBe(true)
+      const called = syncSpies.filter(([, spy]) => spy.mock.calls.length > 0).map(([name, spy]) => [name, spy.mock.calls])
+      expect(called).toEqual([])
     })
 
     test('a browse within 60 s probes nothing; past 60 s it probes again', async () => {
@@ -475,6 +553,16 @@ describe('Kantropos browse read path', () => {
       fx.probePaths.forEach((filePath) => appModule.probeUpstreamFile(filePath))
       await flush()
       expect(stat).toHaveBeenCalledTimes(16)
+    })
+
+    test('the stored path is probed as stored, not normalized', async () => {
+      const stat = statSpy()
+      const present = fx.probePaths[0]
+      const dotted = path.join(path.dirname(present), 'gone') + `${path.sep}..${path.sep}${path.basename(present)}`
+      expect(await appModule.probeUpstreamFile(dotted)).toBe(false)
+      expect(await appModule.probeUpstreamFile(present)).toBe(true)
+      expect(await appModule.probeUpstreamFile(`  ${present}  `)).toBe(true)
+      expect(stat.mock.calls.map(([arg]) => arg)).toEqual([dotted, present])
     })
 
     test('the cache never holds more than maxEntries', async () => {

@@ -5,6 +5,7 @@ import Database from 'better-sqlite3'
 import bcrypt from 'bcryptjs'
 import request from 'supertest'
 import { jest } from '@jest/globals'
+import { cachedStatementCount } from '../src/dbHelpers.js'
 
 // D4 (BE-35): the per-request auth statements, the memo stamp and the fixed
 // statements of the live-refresh routes are prepared once per connection;
@@ -158,5 +159,21 @@ describe('hot-path statements', () => {
     expect(prepared).toHaveLength(shapes.length)
     expect(new Set(prepared).size).toBe(3)
     expect(prepared[3]).toBe(prepared[0])
+  })
+
+  test('jobs-summary polls with varying shapes leave the statement cache size unchanged', async () => {
+    const poll = async (query) => {
+      const res = await asAdmin(`/api/pipeline/jobs/summary?${query}`)
+      expect(res.status).toBe(200)
+    }
+    await poll('job_ids=1')
+    const afterOne = cachedStatementCount(app.authDb)
+    expect(afterOne).toBeGreaterThan(0)
+    const types = ['enrich', 'download', 'pipeline_tick', 'scrape_eurlex', 'scrape_expert_groups']
+    for (let i = 2; i <= 21; i += 1) {
+      const ids = Array.from({ length: i }, (_, k) => k + 1).join(',')
+      await poll(`job_ids=${ids}&types=${types.slice(0, (i % types.length) + 1).join(',')}`)
+    }
+    expect(cachedStatementCount(app.authDb)).toBe(afterOne)
   })
 })

@@ -1510,8 +1510,8 @@ function mapScraperArtifactRow(row) {
   };
 }
 
-// With targetId only that target is stat'ed and counted (the browse passes its own).
-async function listKantroposCorporaOverview(db, { targetId } = {}) {
+// target id -> assigned corpora, one synchronous read.
+function readKantroposAssignmentsByTarget(db) {
   const assignmentRows = tableExists(db, 'corpus_kantropos_assignments')
     ? db
         .prepare(
@@ -1526,7 +1526,7 @@ async function listKantroposCorporaOverview(db, { targetId } = {}) {
         .all()
     : [];
 
-  const assignmentsByTarget = assignmentRows.reduce((map, row) => {
+  return assignmentRows.reduce((map, row) => {
     const key = String(row.target_id || '').trim();
     if (!key) return map;
     const next = map.get(key) || [];
@@ -1541,30 +1541,25 @@ async function listKantroposCorporaOverview(db, { targetId } = {}) {
     map.set(key, next);
     return map;
   }, new Map());
+}
 
+// With targetId only that target is stat'ed and counted (the browse passes its
+// own, with the assignments read in its snapshot). Filesystem probes are async.
+async function listKantroposCorporaOverview(db, { targetId, assignmentsByTarget = readKantroposAssignmentsByTarget(db) } = {}) {
   const targets =
     targetId === undefined || targetId === null
       ? KANTROPOS_TARGETS
       : KANTROPOS_TARGETS.filter((target) => String(target.id) === String(targetId));
   return Promise.all(targets.map(async (target) => {
     const targetPath = String(target.path || '').trim();
-    const directoryExists = Boolean(targetPath) && fs.existsSync(targetPath);
+    const statOrNull = (filePath) => (filePath ? fs.promises.stat(filePath).catch(() => null) : Promise.resolve(null));
     const metadataBibPath = targetPath ? path.join(targetPath, 'metadata.bib') : '';
-    const metadataBibExists = Boolean(metadataBibPath) && fs.existsSync(metadataBibPath);
-    let metadataBibSize = null;
-    let metadataBibModifiedAt = '';
-    let metadataBibStats = null;
-    if (metadataBibExists) {
-      try {
-        const stats = fs.statSync(metadataBibPath);
-        metadataBibStats = stats;
-        metadataBibSize = Number(stats.size || 0);
-        metadataBibModifiedAt = stats.mtime?.toISOString?.() || '';
-      } catch {
-        metadataBibSize = null;
-        metadataBibModifiedAt = '';
-      }
-    }
+    // existsSync semantics: any entry that stats counts as existing.
+    const [directoryStats, metadataBibStats] = await Promise.all([statOrNull(targetPath), statOrNull(metadataBibPath)]);
+    const directoryExists = Boolean(directoryStats);
+    const metadataBibExists = Boolean(metadataBibStats);
+    const metadataBibSize = metadataBibStats ? Number(metadataBibStats.size || 0) : null;
+    const metadataBibModifiedAt = metadataBibStats?.mtime?.toISOString?.() || '';
     const assignments = assignmentsByTarget.get(String(target.id)) || [];
     return {
       ...target,
@@ -1788,21 +1783,21 @@ function listImportedKantroposWorkItems(db, target, limit = null) {
   return rows.map((row) => mapWorkRowToBrowserItem(row));
 }
 
-// Two passes in one read transaction, so a worker commit in between cannot make
+// Two passes in one read transaction (a savepoint inside the browse's
+// snapshot transaction), so a worker commit in between cannot make
 // the summary and the page disagree. Pass 1 reads only ids, paths and corpora of
 // every downloaded work of the assigned corpora and counts them; pass 2 reads the
-// full rows of the first pendingLimit pending works. The file probes run after
-// the transaction, asynchronously, once per distinct work (shared, capped and
-// cached by probeUpstreamFile).
-async function listPendingKantroposWorkItems(db, targetId, importedWorkIdSet, pendingLimit) {
+// full rows of the first pendingLimit pending works. Synchronous; the file
+// probes run later, in probePendingKantroposWorkItems.
+function readPendingKantroposWorkRows(db, targetId, importedWorkIdSet, pendingLimit) {
   const pendingCountByCorpus = new Map();
   const downloadedCountByCorpus = new Map();
-  if (!tableExists(db, 'corpus_kantropos_assignments')) {
-    return { items: [], totalCount: 0, missingFileCount: 0, pendingCountByCorpus, downloadedCountByCorpus };
-  }
-  const target = String(targetId || '');
   // work id -> file_path, in page order.
   const pendingFiles = new Map();
+  if (!tableExists(db, 'corpus_kantropos_assignments')) {
+    return { pendingFiles, pageRows: [], pendingCountByCorpus, downloadedCountByCorpus };
+  }
+  const target = String(targetId || '');
   const pageRows = db.transaction(() => {
     const rows = db
       .prepare(
@@ -1844,7 +1839,12 @@ async function listPendingKantroposWorkItems(db, targetId, importedWorkIdSet, pe
       )
       .all(target, JSON.stringify(pageIds));
   })();
+  return { pendingFiles, pageRows, pendingCountByCorpus, downloadedCountByCorpus };
+}
 
+// The pending items of a read, after the read transaction: each distinct work's
+// file is probed asynchronously (shared, capped and cached by probeUpstreamFile).
+async function probePendingKantroposWorkItems({ pendingFiles, pageRows, pendingCountByCorpus, downloadedCountByCorpus }, importedWorkIdSet) {
   // upstream_update.py skips works whose PDF is not physically present, so a
   // status-only count promises more than actually reaches the RAG (spec 24).
   // Flag rather than hide them: they stay visible and in the graph, but do
@@ -1900,7 +1900,7 @@ async function listPendingKantroposWorkItems(db, targetId, importedWorkIdSet, pe
 }
 
 // Upstream file presence for the Kantropos browse (D5): stat(...).isFile(); a
-// directory or any error counts as missing. Probes of one path share a single
+// directory or any error counts as missing. Probes of one stored path share a single
 // in-flight stat, at most maxInFlight stats run at once across all requests,
 // and results are cached for ttlMs, at most maxEntries of them (oldest
 // inserted evicted first). A file that appears or disappears shows up to ttlMs
@@ -1938,9 +1938,10 @@ async function statIsFile(state, filePath) {
 }
 
 export function probeUpstreamFile(filePath) {
-  const raw = String(filePath || '').trim();
-  if (!raw) return Promise.resolve(false);
-  const key = path.resolve(raw);
+  // Keyed and stat'ed by the stored (trimmed) path as is: no normalization, so
+  // presence is decided exactly as a direct stat of that path decides it.
+  const key = String(filePath || '').trim();
+  if (!key) return Promise.resolve(false);
   const state = upstreamProbe;
   const hit = state.cache.get(key);
   if (hit) {
@@ -1966,11 +1967,26 @@ async function buildKantroposBrowsePayload(db, targetId, options = {}) {
   const currentLimit = Math.max(1, Math.min(500, coerceInt(options.currentLimit, 120) || 120));
   const pendingLimit = Math.max(1, Math.min(500, coerceInt(options.pendingLimit, 120) || 120));
 
-  const assignedCorpora = listAssignedCorporaForKantroposTarget(db, targetId);
-  const currentItemsCount = listImportedKantroposWorkItemCount(db, target);
-  const importedWorkIdSet = listImportedKantroposWorkIdSet(db, target);
-  const currentItems = listImportedKantroposWorkItems(db, target, currentLimit);
-  const pending = await listPendingKantroposWorkItems(db, targetId, importedWorkIdSet, pendingLimit);
+  // Every DB read of the payload but the graph edges, in one read transaction
+  // before the first await: an assignment change while the probes run cannot
+  // make the top-level corpora and target.assigned_corpora disagree.
+  const snapshot = db.transaction(() => {
+    const importedWorkIdSet = listImportedKantroposWorkIdSet(db, target);
+    return {
+      assignedCorpora: listAssignedCorporaForKantroposTarget(db, targetId),
+      currentItemsCount: listImportedKantroposWorkItemCount(db, target),
+      importedWorkIdSet,
+      currentItems: listImportedKantroposWorkItems(db, target, currentLimit),
+      pendingRead: readPendingKantroposWorkRows(db, targetId, importedWorkIdSet, pendingLimit),
+      assignmentsByTarget: readKantroposAssignmentsByTarget(db),
+    };
+  })();
+  const { assignedCorpora, currentItemsCount, importedWorkIdSet, currentItems, assignmentsByTarget } = snapshot;
+  // Stats and counts only this target's metadata.bib, alongside the PDF probes.
+  const [pending, overviews] = await Promise.all([
+    probePendingKantroposWorkItems(snapshot.pendingRead, importedWorkIdSet),
+    listKantroposCorporaOverview(db, { targetId, assignmentsByTarget }),
+  ]);
   const pendingMissingFileCount = pending.missingFileCount;
   // "N pending" promises what will actually reach the RAG, so it excludes works
   // whose PDF is gone; those are reported separately (spec line 24).
@@ -1988,8 +2004,7 @@ async function buildKantroposBrowsePayload(db, targetId, options = {}) {
     ])
   );
 
-  // Stats and counts only this target's metadata.bib, after the read transaction.
-  const overview = (await listKantroposCorporaOverview(db, { targetId })).find((entry) => String(entry.id) === String(targetId)) || null;
+  const overview = overviews.find((entry) => String(entry.id) === String(targetId)) || null;
 
   return {
     source: 'api',

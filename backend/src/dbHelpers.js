@@ -24,6 +24,11 @@ export function cachedStatement(db, sql) {
   return statement
 }
 
+// Test hook: how many statements are cached for this connection.
+export function cachedStatementCount(db) {
+  return statementCache.get(db)?.size ?? 0
+}
+
 export function tableExists(db, name) {
   return Boolean(cachedStatement(db, "SELECT name FROM sqlite_master WHERE type='table' AND name = ?").get(name))
 }
