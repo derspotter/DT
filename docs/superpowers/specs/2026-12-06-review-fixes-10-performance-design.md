@@ -161,6 +161,11 @@ Codex pre-flight 5 (`spec-preflight-5.md`, same folder): D8's replay lifetime an
 an unreachable D8 test, D9's return shape and payload. The rulings are folded in, marked
 **controller ruling (pre-flight 5)**; D8 stays bounded (worst case: a rare duplicate paid run).
 
+Codex pre-flight 6 (`spec-preflight-6.md`, same folder): four findings, all applied as Codex
+proposed, marked **controller ruling (pre-flight 6)**: the boot id is checked by the server
+before a retry can start work; outcome unknown stays in the session map; crawl rank batches use
+the crawl's request path; two D8 test payloads and the cap-test states are corrected.
+
 ## Decisions
 
 ### Backend reads
@@ -503,6 +508,15 @@ says so and the user decides.
 - **Boot id.** `createApp` draws `bootId = crypto.randomUUID()` once per process. Every POST and
   status GET reply carries `boot_id`; `/api/auth/me` (`app.js:3765`) carries it too, so the client
   knows the current boot id from sign-in on. A restart changes it.
+- **Retries carry the expected boot id (controller ruling, pre-flight 6).** An automatic retry sends
+  `expectedBootId`: the boot id of the attempt's first valid acknowledgement if it has one, else
+  the last boot id the client has seen (from `/api/auth/me` or any reply). A first POST from a
+  fresh click sends none, and the attempt takes its `bootId` from its first valid acknowledgement
+  (so a stale `/me` value never turns a confirmed new run into outcome unknown). The server checks
+  `expectedBootId`, when present, right after authorization and the `attemptId` check, before the
+  map lookup, any filesystem work or enqueue; a mismatch answers
+  `412 { error: 'Server restarted', code: 'boot_changed', boot_id }`, a definite answer that starts
+  nothing. The client then shows outcome unknown.
 - **One server map, keyed by user and attempt.** In `createApp`: `attempts`, a `Map` from the key
   `userId:attemptId` to `{ corpusId, filename, state, at, endedAt }`, `state` one of `queued`,
   `running`, `success`, `failed`, set at enqueue, at `started` and at `done` (`endedAt` at `done`).
@@ -535,8 +549,8 @@ says so and the user decides.
 - **Client map.** A module-level `extractionAttempts = new Map()` in `App.svelte`, key
   `${authUser.id}:${corpusId}:${backendFilename}`, value
   `{ attemptId, bootId, startedAt, status, message, resolved, ambiguous, checkDeferred, retryTimer }`.
-  `bootId` is the boot id known at the click. Sign-out (`sessionEpoch` bump, `:1992`, `:2011`)
-  clears the map and cancels every `retryTimer`.
+  `bootId` is set from the attempt's first valid acknowledgement (pre-flight 6). Sign-out
+  (`sessionEpoch` bump, `:1992`, `:2011`) clears the map and cancels every `retryTimer`.
 - **Row states.** Busy (`extracting`/`queued`, **Extract** disabled), terminal (`extracted`,
   `failed`), or **outcome unknown**: message "Outcome unknown — check the seed list", **Extract**
   enabled. Outcome unknown is terminal for the client entry.
@@ -555,8 +569,9 @@ says so and the user decides.
   30 s, until 10 minutes after the click (well inside the 1 h replay window). Before each send, the
   scheduled retry rechecks that the session is unchanged and that the entry still holds this
   attempt id unresolved; a `done` event for the attempt or a sign-out cancels the timer. Stops:
-  - a reply whose `boot_id` differs from the attempt's `bootId`: the server restarted, so a lost
-    first POST can no longer be told apart; no more retries; the row shows outcome unknown;
+  - a `412 boot_changed` answer to a retry (pre-flight 6), or a status reply whose `boot_id`
+    differs from the attempt's `bootId`: the server restarted, so a lost first POST can no longer
+    be told apart; no more retries; the row shows outcome unknown;
   - 10 minutes elapsed without a definite answer: the same.
 - **Who may change upload status.** Only, and only for an entry holding the same attempt id: the
   POST replies (first and retries; this replaces the `corpusScopeEpoch` drop, `stale()`, `:2730`,
@@ -582,9 +597,14 @@ says so and the user decides.
   `success`/`failed` apply as terminal, `queued`/`running` keep the row busy, `unknown` or another
   boot id makes the row outcome unknown. A status reply for an unresolved entry is ignored (the
   guard), except the reconciliation GET above.
-- **Restore of terminal entries.** A terminal entry sets the row's status and message, then
-  `persistStoredUploads()` saves it under the active user and corpus key, and only then the entry
-  is deleted.
+- **Restore of terminal entries.** An `extracted` or `failed` entry sets the row's status and
+  message, then `persistStoredUploads()` saves it under the active user and corpus key, and only
+  then the entry is deleted.
+- **Outcome unknown stays in the session map (controller ruling, pre-flight 6)** until a matching
+  `done` event, a new attempt for that row, or sign-out. Restoring the row overlays it and does not
+  delete it, so a late `done` after switching away and back still finds its attempt id.
+  `persistStoredUploads` leaves the outcome-unknown message out of the saved row (saved as
+  `uploaded` with no message), so a reload still shows the row idle.
 - Rejected: writing late replies into the saved row (the reverted F3); an ingest-runs column keyed
   by attempt; a 409 for any repeated id (pre-flight 3); unbounded retries (pre-flight 4, replaced
   by the 10-minute cap and the boot id); a persistent attempt table (the bounded in-memory map is
@@ -593,8 +613,12 @@ says so and the user decides.
   unknown and may extract again.
 - Tests:
   - Backend, new `extraction-attempts.test.js` (fake interpreter; cap and window injectable):
-    - the `202`, the status reply, `/api/auth/me` and both events carry the expected `boot_id`
-      and `attempt_id`; an invalid id and a non-string (number, array) answer 400 before enqueue;
+    - `boot_id` is on the POST reply, the status reply and `/api/auth/me`; `attempt_id` is on the
+      POST reply and both events (controller ruling, pre-flight 6); an invalid id and a non-string
+      (number, array) answer 400 before enqueue;
+    - boot check (pre-flight 6): a retry with `expectedBootId` from an earlier process answers
+      `412 boot_changed`, the fake interpreter records zero runs, and no `corpora/` directory is
+      created; a matching `expectedBootId` replays normally;
     - idempotency: a second POST with the same id, corpus and file answers `202` with the current
       state (`queued`, then `running`, then `failed`) and the fake interpreter records exactly one
       run; the same id with another file answers 409 and starts nothing; the same id from a second
@@ -604,7 +628,8 @@ says so and the user decides.
       the same file answers today's 404; a replay after the caller lost write access answers 403
       (authorization runs first);
     - cap pressure (cap 3, controller ruling, pre-flight 5): attempt 1 is submitted and its reply
-      discarded by the test; it runs to `failed`; attempts 2 and 3 are `running`; a fourth new id
+      discarded by the test; it runs to `failed`; attempts 2 and 3 are `running` in two different
+      corpora (one extraction runs per corpus at a time, `app.js:3271`; pre-flight 6); a fourth new id
       answers 429 and starts nothing; replaying attempt 1's id answers `202 { state: 'failed' }`
       with no second enqueue; with the clock past `endedAt + 1 h`, a new id evicts attempt 1's entry
       and is accepted, while the running entries stay;
@@ -627,8 +652,11 @@ says so and the user decides.
       id; the routed server answers the current state; one run exists;
     - a retry scheduled after an aborted POST is cancelled by a `done` event for the attempt and,
       separately, by sign-out: no further POST is sent;
-    - a retry answered with another `boot_id`: no more POSTs, the row shows outcome unknown and
+    - a retry answered `412 boot_changed`: no more POSTs, the row shows outcome unknown and
       **Extract** is enabled; likewise after 10 minutes of aborted POSTs (clock advanced);
+    - a late `done` (pre-flight 6): A's row in outcome unknown; switch to B and back to A (the row
+      still shows outcome unknown); a `done status=failed` for the attempt then shows
+      `Extraction failed`; A's saved `localStorage` row never holds the outcome-unknown message;
     - a 403 on a retry after an aborted POST: one status GET follows; `running` keeps the row busy,
       `unknown` gives outcome unknown;
     - a status reply held until after the `done` event, and a `done` before its `202`: the row
@@ -680,7 +708,13 @@ decision; details: controller ruling (pre-flight 1); stop signal and paging: con
       of their candidate ids is ranked with today's light request
       (`select=id,cited_by_count,publication_date`, as `_rank_candidate_ids` does,
       `keyword_search.py:224-278`), batched up to 100 ids per request (`per-page` = batch length),
-      and each such parent keeps its top `max_related` ids by today's rule;
+      and each such parent keeps its top `max_related` ids by today's rule. Rank batches go through
+      the crawl's 8-slot pool and its request path: billable, redirects refused, stop-aware
+      (controller ruling, pre-flight 6). A rank batch that fails without a quota error leaves its
+      ids unranked, as `_rank_candidate_ids` falls back today (ranked ids first, unranked in
+      original order, then the cap); a quota error sets the stop event and the level stops before
+      its detail phase. `_rank_candidate_ids` itself is unchanged for `_collect_candidate_ids` and
+      promoted-seed expansion;
     - **detail phase**: full details only for the deduped union of the kept ids of oversized
       parents and all candidate ids of parents at or under `max_related`, minus ids this crawl
       already holds with the needed fields; batched up to 100 ids (links on when
@@ -789,6 +823,9 @@ decision; details: controller ruling (pre-flight 1); stop signal and paging: con
     not followed, leaves that batch's ids without rows and the crawl continues with the other
     batches; a worker that sets the stop event and is then held before its future completes: the
     coordinator, woken by another successful future, submits nothing new;
+  - rank phase (pre-flight 6): a rank batch answered with a daily-budget `429` stops the crawl with
+    `quota_exhausted` and no detail request is sent; a rank batch failing with a 503 (after
+    retries) or a 3xx leaves its ids unranked and the detail phase runs for the fallback-kept ids;
   - billable quota: a detail batch answered `429` with a daily-budget reset beyond the wait cap
     raises at once (no `time.sleep` call), sets the event, and no further request is submitted;
   - upstream wrapper: the citing request carries the requested `sort` and the `max_related` cap,
@@ -1135,3 +1172,12 @@ id to the extraction route that Task 3 changes). Tasks 5 and 6 both edit
   the existing harness. Oversized candidate sets keep today's light rank-then-detail (light rank
   request, full detail only for kept ids); one-pass full detail only when candidates ≤
   `max_related`; both batched up to 100 ids.
+- **D8, rulings (pre-flight 6):** automatic retries send the expected boot id; the server answers a
+  mismatch with `412 boot_changed` after authorization and before any filesystem work or enqueue,
+  and the client shows outcome unknown; a fresh click takes its boot id from its first valid
+  acknowledgement. Outcome unknown stays in the session map until a matching `done`, a new attempt
+  or sign-out; restore does not delete it; persisted state leaves its message out. Test payloads
+  and the cap test's states (two corpora) corrected.
+- **D9, ruling (pre-flight 6):** crawl rank batches use the 8-slot pool and the billable,
+  redirect-refusing, stop-aware path; ordinary failures fall back to unranked; a rank-phase quota
+  stops the level before its detail phase; the legacy helper is unchanged.
