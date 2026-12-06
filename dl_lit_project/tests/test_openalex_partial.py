@@ -175,28 +175,46 @@ def _quota_fetcher(recorded, result):
     return fetch
 
 
+def _no_network(monkeypatch):
+    """The crawl's batch path is intercepted; anything that still tried HTTP fails the test."""
+    def refuse(*args, **kwargs):
+        raise AssertionError("a test tried to reach the network")
+
+    monkeypatch.setattr(requests.sessions.Session, "request", refuse)
+
+
 def test_keyword_expansion_stops_on_quota(monkeypatch, capsys):
     mod = _load_script(monkeypatch, "keyword_search", "keyword_search_partial_test")
+    _no_network(monkeypatch)
     recorded = []
     monkeypatch.setattr(mod, "fetch_citing_work_ids", _quota_fetcher(recorded, FetchResult()))
     detail_calls = []
-    monkeypatch.setattr(mod, "fetch_referenced_work_details", lambda *a, **k: detail_calls.append(k) or [])
+    monkeypatch.setattr(mod, "fetch_work_details_batch", lambda *a, **k: detail_calls.append(k) or [])
     base = [{"id": "https://openalex.org/W1", "display_name": "one"}]
     stats = mod._crawl_direction(base, 2, 10, None, "upstream", [], set(), None)
     assert "Expansion stopped early" in capsys.readouterr().out
     assert recorded and recorded[0].get("raise_on_quota") is True
+    assert recorded[0].get("billable") is True and recorded[0].get("stop_event") is not None
     assert detail_calls == []
-    assert stats["processed"] == 1
+    assert stats["processed"] == 1 and stats["quota_exhausted"] is True
 
 
 def test_keyword_detail_fetch_stops_on_quota(monkeypatch, capsys):
     mod = _load_script(monkeypatch, "keyword_search", "keyword_search_partial_test")
+    _no_network(monkeypatch)
     recorded = []
-    monkeypatch.setattr(mod, "fetch_referenced_work_details", _quota_fetcher(recorded, FetchResult()))
+
+    def quota(ids, *args, **kwargs):
+        recorded.append(kwargs)
+        raise OpenAlexRateLimitExceeded("daily quota exhausted")
+
+    monkeypatch.setattr(mod, "fetch_work_details_batch", quota)
     base = [{"id": "https://openalex.org/W1", "display_name": "one", "referenced_works": ["https://openalex.org/W2"]}]
-    mod._crawl_direction(base, 2, 10, None, "downstream", [], set(), None)
+    stats = mod._crawl_direction(base, 2, 10, None, "downstream", [], set(), None)
     assert "Expansion detail fetch stopped early" in capsys.readouterr().out
-    assert recorded and recorded[0].get("raise_on_quota") is True
+    assert len(recorded) == 1 and stats["quota_exhausted"] is True
+    assert recorded[0].get("billable") is True and recorded[0].get("allow_redirects") is False
+    assert recorded[0].get("stop_event") is not None
 
 
 def _seed_expand_main(monkeypatch, tmp_path, mod, *direction_flags):
@@ -290,39 +308,45 @@ def _quota_with_partial(recorded, partial):
 
 def test_keyword_detail_quota_keeps_partial_details_and_stops_the_crawl(monkeypatch, capsys):
     mod = _load_script(monkeypatch, "keyword_search", "keyword_search_partial_test")
-    recorded = []
-    monkeypatch.setattr(
-        mod, "fetch_referenced_work_details", _quota_with_partial(recorded, [{"openalex_id": "https://openalex.org/W2", "title": "two"}])
-    )
-    collect_calls = []
-    real_collect = mod._collect_candidate_ids
-    monkeypatch.setattr(mod, "_collect_candidate_ids", lambda *a, **k: collect_calls.append(1) or real_collect(*a, **k))
-    base = [{"id": "https://openalex.org/W1", "display_name": "one", "referenced_works": ["https://openalex.org/W2", "https://openalex.org/W3"]}]
+    _no_network(monkeypatch)
+    batches = []
+
+    def batch(ids, *args, **kwargs):
+        batches.append(list(ids))
+        if "W2" in ids:
+            return [{"openalex_id": f"https://openalex.org/{wid}", "title": f"t{wid}"} for wid in ids]
+        raise OpenAlexRateLimitExceeded("daily quota exhausted")
+
+    monkeypatch.setattr(mod, "fetch_work_details_batch", batch)
+    refs = [f"https://openalex.org/W{i}" for i in range(2, 152)]  # two detail batches of 100 and 50
+    base = [{"id": "https://openalex.org/W1", "display_name": "one", "referenced_works": refs}]
     all_items = list(base)
-    stats = mod._crawl_direction(base, 3, 10, None, "downstream", all_items, set(), None)
-    assert stats["quota_exhausted"] is True and stats["added"] == 2
-    # W2's details are kept; W3, whose details never came, is kept as its bare id (round 2).
-    assert [i["id"] for i in all_items] == ["https://openalex.org/W1", "https://openalex.org/W2", "https://openalex.org/W3"]
-    assert all_items[1]["display_name"] == "two" and all_items[2]["display_name"] is None
-    assert len(collect_calls) == 1  # kept but not crawled further
+    stats = mod._crawl_direction(base, 3, 200, None, "downstream", all_items, set(), None)
+    assert stats["quota_exhausted"] is True and stats["added"] == 150
+    # The answered batch's details are kept; the quota batch's ids are kept as bare ids.
+    assert [i["id"] for i in all_items] == ["https://openalex.org/W1", *refs]
+    assert all_items[1]["display_name"] == "tW2" and all_items[100]["display_name"] == "tW101"
+    assert all(i["display_name"] is None for i in all_items[101:])
+    assert len(batches) == 2  # kept but not crawled further: no next level
 
 
 def test_keyword_citing_quota_keeps_the_partial_candidates(monkeypatch, capsys):
     mod = _load_script(monkeypatch, "keyword_search", "keyword_search_partial_test")
+    _no_network(monkeypatch)
+    citing = []
     monkeypatch.setattr(
-        mod, "fetch_citing_work_ids", _quota_with_partial([], [{"openalex_id": "https://openalex.org/W5"}])
+        mod, "fetch_citing_work_ids",
+        _quota_with_partial(citing, [{"openalex_id": "https://openalex.org/W5", "title": "c", "cited_by_count": 4}]),
     )
     asked = []
-    monkeypatch.setattr(
-        mod,
-        "fetch_referenced_work_details",
-        lambda ids, *a, **k: asked.append(list(ids)) or FetchResult([{"openalex_id": "https://openalex.org/W5", "title": "c"}]),
-    )
+    monkeypatch.setattr(mod, "fetch_work_details_batch", lambda ids, *a, **k: asked.append(list(ids)) or [])
     base = [{"id": "https://openalex.org/W1", "display_name": "one"}]
     all_items = list(base)
     stats = mod._crawl_direction(base, 2, 10, None, "upstream", all_items, set(), None)
     assert stats["quota_exhausted"] is True and stats["added"] == 1
-    assert asked and "W5" in asked[0][0]
+    # The partial citing rows are the details: no detail fetch runs, and no next level.
+    assert asked == [] and len(citing) == 1
+    assert [(i["id"], i["display_name"], i["cited_by_count"]) for i in all_items[1:]] == [("https://openalex.org/W5", "c", 4)]
 
 
 def test_keyword_expansion_reports_the_quota_stop_and_skips_the_next_direction(monkeypatch, capsys):
@@ -397,11 +421,13 @@ def test_seed_expand_keeps_partial_details_reports_and_stops(monkeypatch, tmp_pa
 
 def test_keyword_citing_partial_survives_a_detail_quota(monkeypatch, capsys):
     mod = _load_script(monkeypatch, "keyword_search", "keyword_search_partial_test")
+    _no_network(monkeypatch)
     monkeypatch.setattr(
         mod, "fetch_citing_work_ids",
         _quota_with_partial([], [{"openalex_id": "https://openalex.org/W5", "title": "Citing Five", "year": 2020}]),
     )
-    monkeypatch.setattr(mod, "fetch_referenced_work_details", _quota_with_partial([], []))
+    detail = []
+    monkeypatch.setattr(mod, "fetch_work_details_batch", _quota_with_partial(detail, []))
     base = [{"id": "https://openalex.org/W1", "display_name": "one"}]
     all_items = list(base)
     stats = mod._crawl_direction(base, 2, 10, None, "upstream", all_items, set(), None)
@@ -411,6 +437,7 @@ def test_keyword_citing_partial_survives_a_detail_quota(monkeypatch, capsys):
     ]
     record = mod.openalex_result_to_record(all_items[1], run_id=1)
     assert record["openalex_id"] and record["title"] == "Citing Five"
+    assert detail == []  # the citing rows are the details: no detail fetch follows
 
 
 def test_seed_expand_citing_partial_survives_a_detail_quota(monkeypatch, tmp_path, capsys):

@@ -1,0 +1,620 @@
+"""Keyword expansion: level batches, one refilled pool of 8 and a shared quota stop (D9, PY-07).
+
+No test reaches the network: the OpenAlex session is a recorder answering from a dict of fake
+works, and the rate limiter is a fake that never waits.
+"""
+import importlib.util
+import threading
+from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
+
+import pytest
+import requests
+
+from dl_lit import utils
+from dl_lit.utils import FetchResult, OpenAlexRateLimitExceeded
+
+SCRIPT = Path(__file__).resolve().parents[2] / "backend" / "scripts" / "keyword_search.py"
+RANK_SELECT = "id,cited_by_count,publication_date"
+GATE_TIMEOUT = 10
+
+
+def _load(monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    spec = importlib.util.spec_from_file_location("keyword_search_batching_test", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _url(wid):
+    return f"https://openalex.org/{wid}"
+
+
+def _work(wid, *, refs=(), cited=0, date="2000-01-01"):
+    return {
+        "id": _url(wid),
+        "display_name": f"title {wid}",
+        "authorships": [],
+        "publication_year": int(date[:4]),
+        "publication_date": date,
+        "cited_by_count": cited,
+        "referenced_works_count": len(refs),
+        "referenced_works": [_url(r) for r in refs],
+    }
+
+
+class _Resp:
+    def __init__(self, status=200, payload=None, headers=None):
+        self.status_code = status
+        self._payload = payload if payload is not None else {"results": [], "meta": {}}
+        self.headers = headers or {}
+
+    def json(self):
+        return self._payload
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"{self.status_code} error", response=self)
+
+
+def _quota_429():
+    # A daily-budget answer: the reset is far beyond the wait cap.
+    return _Resp(429, headers={"X-RateLimit-Limit": "100000", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "36000"})
+
+
+class _Call:
+    def __init__(self, url, query, kwargs):
+        self.url = url
+        self.query = query
+        self.kwargs = kwargs
+        filt = query.get("filter", "")
+        self.ids = filt[len("openalex_id:"):].split("|") if filt.startswith("openalex_id:") else []
+        self.cites = filt[len("cites:"):] if filt.startswith("cites:") else None
+        if self.cites is not None:
+            self.kind = "cites"
+        elif query.get("select") == RANK_SELECT:
+            self.kind = "rank"
+        else:
+            self.kind = "detail"
+
+
+class _Recorder:
+    """The OpenAlex session: records every get and answers from ``works`` / ``citing``."""
+
+    def __init__(self, works=None, citing=None, handler=None):
+        self.works = works or {}
+        self.citing = citing or {}
+        self.handler = handler
+        self.calls = []
+        self.lock = threading.Lock()
+
+    def get(self, url, headers=None, params=None, timeout=None, **kwargs):
+        query = dict(parse_qsl(urlsplit(url).query))
+        query.update({k: str(v) for k, v in (params or {}).items()})
+        call = _Call(url, query, kwargs)
+        with self.lock:
+            self.calls.append(call)
+        if self.handler is not None:
+            answer = self.handler(call)
+            if answer is not None:
+                return answer
+        return self.answer(call)
+
+    def answer(self, call):
+        if call.cites is not None:
+            rows = list(self.citing.get(call.cites, []))
+        else:
+            rows = [self.works[i] for i in call.ids if i in self.works]
+        per_page = int(call.query.get("per-page", "25"))
+        return _Resp(200, {"results": rows[:per_page], "meta": {}})
+
+    def of(self, kind):
+        return [c for c in self.calls if c.kind == kind]
+
+
+class _Limiter:
+    """Never waits; keeps the billable block an answer imposes (no decay)."""
+
+    def __init__(self, on_wait=None):
+        self.blocks = {}
+        self.on_wait = on_wait
+
+    def wait_if_needed(self, service, units=1):
+        if self.on_wait is not None:
+            self.on_wait()
+        return True
+
+    def impose_block(self, service, seconds):
+        self.blocks[service] = max(seconds, self.blocks.get(service, 0))
+
+    def remaining_block_seconds(self, service):
+        return self.blocks.get(service, 0.0)
+
+
+@pytest.fixture(autouse=True)
+def _offline(monkeypatch, tmp_path):
+    def no_network(*args, **kwargs):
+        raise AssertionError("a test tried to reach the network")
+
+    monkeypatch.setattr(requests.sessions.Session, "request", no_network)  # requests.get goes through it too
+    monkeypatch.setenv("OPENALEX_API_KEY", "test-key")
+    monkeypatch.setenv("RAG_FEEDER_OPENALEX_QUOTA_PATH", str(tmp_path / "quota.json"))
+    sleeps = []
+    monkeypatch.setattr(utils.time, "sleep", lambda seconds: sleeps.append(seconds))
+    return sleeps
+
+
+def _setup(monkeypatch, recorder):
+    mod = _load(monkeypatch)
+    monkeypatch.setattr(mod, "get_openalex_session", lambda: recorder)
+    return mod
+
+
+def _capture_event(monkeypatch, mod, factory=threading.Event):
+    captured = []
+
+    def make():
+        event = factory()
+        captured.append(event)
+        return event
+
+    monkeypatch.setattr(mod, "_new_stop_event", make)
+    return captured
+
+
+def _crawl(mod, base, depth, max_related, direction, limiter=None, sort="most_cited"):
+    all_items = list(base)
+    global_ids = {mod._normalize_candidate_id(i["id"]) for i in base}
+    stats = mod._crawl_direction(
+        base, depth, max_related, None, direction, all_items, global_ids, limiter or _Limiter(), related_sort=sort,
+    )
+    return stats, all_items
+
+
+def _ids(items):
+    return [mod_id.rsplit("/", 1)[-1] for mod_id in (i["id"] for i in items)]
+
+
+def _expected_rank(mod, monkeypatch, works, refs, sort, cap):
+    """What _rank_candidate_ids keeps for the same metrics."""
+    def fake_get(params, mailto=None, retries=3):
+        ids = params["filter"][len("openalex_id:"):].split("|")
+        return {"results": [works[i] for i in ids if i in works]}
+
+    with monkeypatch.context() as m:
+        m.setattr(mod, "_openalex_get", fake_get)
+        return mod._rank_candidate_ids(refs, sort, cap, None)
+
+
+def _three_parents():
+    # 150 unique candidates: 1-60, 46-105, 91-150; cited_by_count with ties.
+    works = {f"W{i}": _work(f"W{i}", cited=(i * 37) % 23) for i in range(1, 151)}
+    refs = {
+        "W1001": [f"W{i}" for i in range(1, 61)],
+        "W1002": [f"W{i}" for i in range(46, 106)],
+        "W1003": [f"W{i}" for i in range(91, 151)],
+    }
+    base = [_work(p, refs=r) for p, r in refs.items()]
+    return works, refs, base
+
+
+# --- downstream: refresh → rank → detail ------------------------------------------------------
+
+def test_oversized_parents_get_two_rank_requests_and_one_detail_request_for_kept_ids(monkeypatch):
+    works, refs, base = _three_parents()
+    recorder = _Recorder(works)
+    mod = _setup(monkeypatch, recorder)
+    stats, all_items = _crawl(mod, base, 1, 30, "downstream")
+
+    rank, detail = recorder.of("rank"), recorder.of("detail")
+    assert len(recorder.calls) == 3 and len(rank) == 2 and len(detail) == 1  # on 5260a9e: 9
+    for call in rank + detail:
+        assert call.query["per-page"] == str(len(call.ids))
+        assert call.kwargs.get("allow_redirects") is False
+    rank_ids = [i for c in rank for i in c.ids]
+    assert len(rank_ids) == len(set(rank_ids)) == 150
+
+    kept = {p: _expected_rank(mod, monkeypatch, works, r, "most_cited", 30) for p, r in refs.items()}
+    kept_union = list(dict.fromkeys(i for p in refs for i in kept[p]))
+    assert len(detail[0].ids) == len(set(detail[0].ids)) <= 90
+    assert set(detail[0].ids) == set(kept_union)  # no dropped candidate is detailed
+
+    assert _ids(all_items[3:]) == kept_union  # parents in queue order, each in ranked order
+    assert stats["matched"] == 90 and stats["added"] == len(kept_union)
+    assert stats["processed"] == 3 + len(kept_union) and stats["quota_exhausted"] is False
+    assert all_items[3]["display_name"] == f"title {kept_union[0]}"
+
+
+def test_parent_at_or_under_the_cap_gets_no_rank_request_and_keeps_its_order(monkeypatch):
+    works, refs, base = _three_parents()
+    small = [f"W{i}" for i in range(209, 199, -1)]  # 10 candidates, not sorted
+    works.update({w: _work(w, cited=500) for w in small})
+    base.append(_work("W1004", refs=small))
+    recorder = _Recorder(works)
+    mod = _setup(monkeypatch, recorder)
+    _, all_items = _crawl(mod, base, 1, 30, "downstream")
+
+    assert not any(w in c.ids for c in recorder.of("rank") for w in small)
+    assert len(recorder.of("detail")) == 1 and set(small) <= set(recorder.of("detail")[0].ids)
+    assert _ids(all_items)[-10:] == small
+
+
+def test_newest_ranks_by_publication_date(monkeypatch):
+    refs = ["W1", "W2", "W3", "W4", "W5"]
+    dates = {"W1": "2001-05-01", "W2": "2019-01-01", "W3": "2010-01-01", "W4": "2020-06-30", "W5": "1999-01-01"}
+    works = {w: _work(w, cited=100 - int(w[1:]), date=dates[w]) for w in refs}
+    recorder = _Recorder(works)
+    mod = _setup(monkeypatch, recorder)
+    _, all_items = _crawl(mod, [_work("W1000", refs=refs)], 1, 2, "downstream", sort="newest")
+
+    assert _ids(all_items[1:]) == ["W4", "W2"]
+    assert _ids(all_items[1:]) == _expected_rank(mod, monkeypatch, works, refs, "newest", 2)
+
+
+def test_parents_without_referenced_works_share_one_refresh_request(monkeypatch):
+    works = {
+        "W1001": _work("W1001", refs=["W1", "W2"]),
+        "W1002": _work("W1002", refs=["W3"]),
+        "W1": _work("W1"), "W2": _work("W2"), "W3": _work("W3"),
+    }
+    recorder = _Recorder(works)
+    mod = _setup(monkeypatch, recorder)
+    base = [{"id": _url("W1001"), "display_name": "a"}, {"id": _url("W1002"), "display_name": "b"}]
+    stats, all_items = _crawl(mod, base, 1, 10, "downstream")
+
+    refresh = [c for c in recorder.calls if set(c.ids) & {"W1001", "W1002"}]
+    assert len(refresh) == 1 and refresh[0].ids == ["W1001", "W1002"]  # on 5260a9e: two
+    assert "referenced_works" in refresh[0].query["select"].split(",")
+    assert _ids(all_items[2:]) == ["W1", "W2", "W3"]
+    assert len(recorder.calls) == 2 and stats["matched"] == 3
+
+
+def test_processed_counts_the_leaves_at_depth_two(monkeypatch):
+    works = {
+        "W10": _work("W10", refs=["W11", "W12"]),
+        "W11": _work("W11", refs=["W13", "W14"]),
+        "W12": _work("W12"),
+        "W13": _work("W13"), "W14": _work("W14"),
+    }
+    recorder = _Recorder(works)
+    mod = _setup(monkeypatch, recorder)
+    stats, all_items = _crawl(mod, [works["W10"]], 2, 10, "downstream")
+
+    assert _ids(all_items) == ["W10", "W11", "W12", "W13", "W14"]
+    assert stats["processed"] == 5 and stats["added"] == 4
+    level0, refresh, level1 = recorder.calls
+    assert level0.ids == ["W11", "W12"] and "referenced_works" in level0.query["select"].split(",")
+    assert refresh.ids == ["W12"]  # no referenced_works: refreshed, as today
+    assert level1.ids == ["W13", "W14"] and "referenced_works" not in level1.query["select"].split(",")
+
+
+# --- upstream: one citing list per parent, its rows are the details ---------------------------
+
+def _citing_row(wid, cited=7):
+    return {"id": wid, "display_name": f"citing {wid}", "authorships": [], "cited_by_count": cited, "publication_year": 2020}
+
+
+def test_upstream_makes_one_citing_request_per_parent_and_no_detail_request(monkeypatch):
+    citing = {
+        "W1": [_citing_row(_url(f"W{i}"), cited=i) for i in range(20, 25)],
+        "W2": [_citing_row("W5", cited=55), _citing_row(_url("W5"), cited=1), _citing_row(_url("W6"))],
+    }
+    recorder = _Recorder(citing=citing)
+    mod = _setup(monkeypatch, recorder)
+    base = [_work("W1"), _work("W2")]
+    stats, all_items = _crawl(mod, base, 1, 3, "upstream")
+
+    assert len(recorder.of("cites")) == 2 and recorder.of("detail") == [] and recorder.of("rank") == []
+    for call in recorder.calls:
+        assert call.query["sort"] == "cited_by_count:desc"
+        assert call.kwargs.get("allow_redirects") is False
+        assert "cited_by_count" in call.query["select"]
+    # W1 capped at max_related=3; W5 and https://openalex.org/W5 give one item (first wins).
+    assert _ids(all_items[2:]) == ["W20", "W21", "W22", "W5", "W6"]
+    assert [i["cited_by_count"] for i in all_items[2:]] == [20, 21, 22, 55, 7]
+    assert stats["matched"] == 5 and stats["added"] == 5
+
+
+def test_upstream_crossref_url_is_replaced_and_redirects_are_not_followed(monkeypatch):
+    def handler(call):
+        if call.cites == "W8":
+            return _Resp(301, headers={"Location": "https://elsewhere.example/works"})
+        if call.cites == "W9":
+            return _Resp(200, {"results": [_citing_row("W90")], "meta": {"next_page": "https://evil.example/works?page=2"}})
+        return None
+
+    recorder = _Recorder(citing={"W7": [_citing_row("W70")]}, handler=handler)
+    mod = _setup(monkeypatch, recorder)
+    base = [
+        {**_work("W7"), "cited_by_api_url": "https://api.crossref.org/works/10.1/x"},
+        _work("W8"),
+        _work("W9"),
+    ]
+    stats, all_items = _crawl(mod, base, 1, 10, "upstream")
+
+    assert sorted(c.cites for c in recorder.calls) == ["W7", "W8", "W9"]  # no follow-up request
+    assert all(urlsplit(c.url).netloc == "api.openalex.org" for c in recorder.calls)
+    assert all(c.kwargs.get("allow_redirects") is False for c in recorder.calls)
+    assert _ids(all_items[3:]) == ["W70", "W90"] and stats["quota_exhausted"] is False
+
+
+# --- the pool: at most 8 in flight, a shared stop ---------------------------------------------
+
+class _Admitted:
+    """Counts the requests inside ``get``; ``all_in`` is set once ``n`` of them are."""
+
+    def __init__(self, n):
+        self.n = n
+        self.count = 0
+        self.lock = threading.Lock()
+        self.all_in = threading.Event()
+
+    def enter(self):
+        with self.lock:
+            self.count += 1
+            if self.count == self.n:
+                self.all_in.set()
+
+
+def _twenty_parents():
+    works, base = {}, []
+    for p in range(20):
+        refs = [f"W{p * 100 + i}" for i in range(1, 101)]
+        works.update({r: _work(r) for r in refs})
+        base.append(_work(f"W{90000 + p}", refs=refs))
+    return works, base
+
+
+def test_at_most_eight_requests_are_in_flight(monkeypatch):
+    works, base = _twenty_parents()
+    lock = threading.Lock()
+    state = {"now": 0, "max": 0}
+    full = threading.Event()
+
+    def handler(call):
+        with lock:
+            state["now"] += 1
+            state["max"] = max(state["max"], state["now"])
+            if state["now"] == 8:
+                full.set()
+        full.wait(GATE_TIMEOUT)
+        with lock:
+            state["now"] -= 1
+        return None
+
+    recorder = _Recorder(works, handler=handler)
+    mod = _setup(monkeypatch, recorder)
+    waited = []
+    real_wait = mod.wait
+    monkeypatch.setattr(mod, "wait", lambda fs, **kw: waited.append(len(fs)) or real_wait(fs, **kw))
+    stats, all_items = _crawl(mod, base, 1, 100, "downstream")
+
+    assert len(recorder.of("detail")) == 20 and len(all_items) == 20 + 2000
+    assert full.is_set() and state["max"] == 8
+    assert max(waited) == 8
+
+
+def test_quota_on_the_third_of_twenty_detail_batches_stops_submissions_and_keeps_partials(monkeypatch, _offline):
+    works, base = _twenty_parents()
+    recorder = _Recorder(works)
+    mod = _setup(monkeypatch, recorder)
+    events = _capture_event(monkeypatch, mod)
+    others = _Admitted(7)
+
+    def handler(call):
+        if call.ids[0] == "W201":  # the third batch, once the other 7 in flight are admitted
+            others.all_in.wait(GATE_TIMEOUT)
+            return _quota_429()
+        others.enter()
+        events[0].wait(GATE_TIMEOUT)  # the others answer only after the stop is set
+        return None
+
+    recorder.handler = handler
+    stats, all_items = _crawl(mod, base, 2, 100, "downstream")
+
+    assert stats["quota_exhausted"] is True and events[0].is_set()
+    assert len(recorder.calls) == 8  # the 8 in flight; nothing submitted after the quota
+    first = sorted(int(c.ids[0][1:]) // 100 for c in recorder.calls)
+    assert first == list(range(8))
+    assert _offline == []  # the billable daily-budget 429 never sleeps
+    # Every candidate is kept: rows from the 7 answered batches, bare ids for the rest.
+    assert len(all_items) == 20 + 2000
+    titled = {i["id"].rsplit("/", 1)[-1] for i in all_items[20:] if i["display_name"]}
+    answered = {f"W{p * 100 + i}" for p in (0, 1, 3, 4, 5, 6, 7) for i in range(1, 101)}
+    assert titled == answered
+    assert stats["processed"] == 20  # no next level
+
+
+def test_a_daily_budget_429_on_a_detail_batch_raises_without_sleeping(monkeypatch, _offline):
+    works = {w: _work(w) for w in ("W1", "W2")}
+    recorder = _Recorder(works, handler=lambda call: _quota_429())
+    mod = _setup(monkeypatch, recorder)
+    events = _capture_event(monkeypatch, mod)
+    stats, all_items = _crawl(mod, [_work("W100", refs=["W1", "W2"])], 2, 10, "downstream")
+
+    assert stats["quota_exhausted"] is True and events[0].is_set()
+    assert len(recorder.calls) == 1 and _offline == []
+    assert [(i["id"], i["display_name"]) for i in all_items[1:]] == [(_url("W1"), None), (_url("W2"), None)]
+
+
+def test_a_worker_held_in_the_limiter_sends_nothing_after_another_hits_quota(monkeypatch):
+    works = {f"W{i}": _work(f"W{i}") for i in range(1, 201)}
+    recorder = _Recorder(works, handler=lambda call: _quota_429())
+    mod = _setup(monkeypatch, recorder)
+    set_by = []
+
+    class RecordingEvent(threading.Event):
+        def set(self):
+            if not self.is_set():
+                set_by.append(threading.current_thread() is threading.main_thread())
+            super().set()
+
+    events = _capture_event(monkeypatch, mod, RecordingEvent)
+    held = threading.Lock()
+    first = []
+
+    def on_wait():
+        with held:
+            is_first = not first
+            first.append(1)
+        if is_first:
+            events[0].wait(GATE_TIMEOUT)  # held until the other request has hit the quota
+
+    raised = []
+    real_batch = mod.fetch_work_details_batch
+
+    def batch(*args, **kwargs):
+        try:
+            return real_batch(*args, **kwargs)
+        except OpenAlexRateLimitExceeded as exc:
+            raised.append(exc)
+            raise
+
+    monkeypatch.setattr(mod, "fetch_work_details_batch", batch)
+    stats, _ = _crawl(mod, [_work("W1000", refs=list(works))], 1, 0, "downstream", limiter=_Limiter(on_wait))
+
+    assert len(first) == 2 and len(recorder.calls) == 1  # the held worker made no http.get
+    assert len(raised) == 2 and stats["quota_exhausted"] is True
+    assert set_by == [False]  # the failing worker set it, before the crawl saw its future
+
+
+def test_a_worker_that_set_the_stop_before_its_future_completed_blocks_the_refill(monkeypatch):
+    works, base = _twenty_parents()
+    recorder = _Recorder(works)
+    mod = _setup(monkeypatch, recorder)
+    worker_set = threading.Event()
+    release = threading.Event()
+    seen = []
+
+    class HoldEvent(threading.Event):
+        def set(self):
+            super().set()
+            if threading.current_thread() is not threading.main_thread():
+                worker_set.set()
+                release.wait(GATE_TIMEOUT)  # the worker's future is not complete yet
+
+        def is_set(self):
+            value = super().is_set()
+            if value and threading.current_thread() is threading.main_thread() and not release.is_set():
+                seen.append("held")
+                release.set()
+            return value
+
+    _capture_event(monkeypatch, mod, HoldEvent)
+    others = _Admitted(7)
+
+    def handler(call):
+        if call.ids[0] == "W201":
+            others.all_in.wait(GATE_TIMEOUT)
+            return _quota_429()
+        others.enter()
+        worker_set.wait(GATE_TIMEOUT)  # answer once the stop is set, while its setter is held
+        return None
+
+    recorder.handler = handler
+    stats, _ = _crawl(mod, base, 1, 100, "downstream")
+
+    assert seen == ["held"]  # the coordinator, woken by another future, saw the set event
+    assert len(recorder.calls) == 8 and stats["quota_exhausted"] is True
+
+
+def test_quota_stops_a_multipage_citing_fetch_and_a_pending_retry(monkeypatch, _offline):
+    recorder = _Recorder()
+    mod = _setup(monkeypatch, recorder)
+    events = _capture_event(monkeypatch, mod)
+
+    def handler(call):
+        if call.cites == "W1":
+            events[0].wait(GATE_TIMEOUT)  # page 1 answers once another request hit the quota
+            return _Resp(200, {
+                "results": [_citing_row("W11"), _citing_row("W12")],
+                "meta": {"next_page": "https://api.openalex.org/works?filter=cites:W1&page=2"},
+            })
+        if call.cites == "W2":
+            return _quota_429()
+        if call.cites == "W3":
+            return _Resp(503)
+        return None
+
+    recorder.handler = handler
+    monkeypatch.setattr(utils.time, "sleep", lambda s: _offline.append(s) or events[0].wait(GATE_TIMEOUT))
+    stats, all_items = _crawl(mod, [_work("W1"), _work("W2"), _work("W3")], 2, 100, "upstream")
+
+    assert stats["quota_exhausted"] is True
+    assert not any(c.query.get("page") == "2" for c in recorder.calls)  # page 2 never requested
+    assert [c.cites for c in recorder.calls].count("W3") == 1  # the 503 got no second attempt
+    assert len(_offline) == 1
+    assert _ids(all_items[3:]) == ["W11", "W12"]  # page 1's rows are kept
+
+
+# --- ordinary failures and the rank phase ------------------------------------------------------
+
+def test_a_detail_batch_answered_with_a_redirect_loses_only_its_ids(monkeypatch):
+    works = {f"W{i}": _work(f"W{i}") for i in range(1, 201)}
+
+    def handler(call):
+        if call.ids and call.ids[0] == "W1":
+            return _Resp(302, headers={"Location": "https://elsewhere.example/x"})
+        return None
+
+    recorder = _Recorder(works, handler=handler)
+    mod = _setup(monkeypatch, recorder)
+    stats, all_items = _crawl(mod, [_work("W1000", refs=list(works))], 1, 0, "downstream")
+
+    assert len(recorder.calls) == 2 and all(c.kwargs.get("allow_redirects") is False for c in recorder.calls)
+    assert _ids(all_items[1:]) == [f"W{i}" for i in range(101, 201)]
+    assert stats["quota_exhausted"] is False and stats["matched"] == 100
+
+
+def test_a_rank_phase_quota_stops_before_the_detail_phase(monkeypatch):
+    works = {f"W{i}": _work(f"W{i}", cited=i) for i in range(1, 151)}
+
+    def handler(call):
+        return _quota_429() if call.kind == "rank" and call.ids[0] == "W1" else None
+
+    recorder = _Recorder(works, handler=handler)
+    mod = _setup(monkeypatch, recorder)
+    stats, all_items = _crawl(mod, [_work("W1000", refs=list(works))], 2, 30, "downstream")
+
+    assert stats["quota_exhausted"] is True
+    assert recorder.of("detail") == [] and 1 <= len(recorder.of("rank")) <= 2
+    assert all(i["display_name"] is None for i in all_items[1:])  # kept as bare ids
+
+
+def test_failed_rank_batches_leave_ids_unranked_and_the_detail_phase_runs(monkeypatch, _offline):
+    works = {f"W{i}": _work(f"W{i}", cited=i) for i in range(1, 151)}
+
+    def handler(call):
+        if call.kind == "rank":
+            if call.ids[0] == "W1":
+                return _Resp(503)
+            return _Resp(301, headers={"Location": "https://elsewhere.example/x"})
+        return None
+
+    recorder = _Recorder(works, handler=handler)
+    mod = _setup(monkeypatch, recorder)
+    stats, all_items = _crawl(mod, [_work("W1000", refs=list(works))], 1, 30, "downstream")
+
+    rank = recorder.of("rank")
+    assert [c.ids[0] for c in rank].count("W1") == 3 and [c.ids[0] for c in rank].count("W101") == 1
+    assert len(recorder.of("detail")) == 1 and recorder.of("detail")[0].ids == [f"W{i}" for i in range(1, 31)]
+    assert _ids(all_items[1:]) == [f"W{i}" for i in range(1, 31)]
+    assert stats["quota_exhausted"] is False
+
+
+# --- the legacy helpers keep their shapes ------------------------------------------------------
+
+def test_fetch_upstream_candidates_without_rows_returns_a_plain_list(monkeypatch):
+    mod = _load(monkeypatch)
+    sent = []
+
+    def fake_fetch(url, rate_limiter, **kwargs):
+        sent.append(kwargs)
+        return FetchResult([{"openalex_id": _url("W5")}, {"openalex_id": "W6"}, {"openalex_id": _url("W5")}])
+
+    monkeypatch.setattr(mod, "fetch_citing_work_ids", fake_fetch)
+    work = _work("W1")
+    assert mod._fetch_upstream_candidates(work, None, None, 5) == ["W5", "W6", "W5"]
+    assert mod._collect_candidate_ids(work, 5, None, None, direction="upstream") == ([], ["W5", "W6"])
+    assert all(set(k) == {"mailto", "max_citations", "raise_on_quota"} for k in sent)

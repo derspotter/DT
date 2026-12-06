@@ -143,6 +143,8 @@ def fetch_citing_work_ids(
     timeout=20,
     api_key=None,
     raise_on_quota: bool = False,
+    stop_event=None,
+    billable=None,
 ):
     """
     Fetches the OpenAlex IDs of works that cite the work at the given URL.
@@ -152,6 +154,9 @@ def fetch_citing_work_ids(
     ``complete`` False (and ``quota_exhausted`` on OpenAlex quota). With
     ``raise_on_quota`` the OpenAlexRateLimitExceeded is re-raised after the warning, with
     the FetchResult of the pages fetched before it as its ``partial`` attribute.
+
+    ``stop_event`` and ``billable`` go to ``openalex_request_json``; a set ``stop_event`` also
+    stops the fetch before its next page, as a quota error does.
     """
     if not cited_by_url:
         return FetchResult()
@@ -165,7 +170,10 @@ def fetch_citing_work_ids(
         _warn_if_incomplete(citing_work_ids, "citing works")
         return citing_work_ids
     quota_error = None
-    select_fields = "id,title,display_name,authorships,publication_year,doi,type"
+    select_fields = (
+        "id,title,display_name,authorships,publication_year,doi,type,"
+        "referenced_works_count,cited_by_count,publication_date"
+    )
     if include_links:
         select_fields += ",referenced_works,cited_by_api_url"
     url = f"{openalex_url}&select={select_fields}&per-page=100&mailto={mailto}"
@@ -177,6 +185,7 @@ def fetch_citing_work_ids(
 
     while url and len(citing_work_ids) < max_citations:
         try:
+            _raise_if_stopped(stop_event)
             http = session or requests
             data = openalex_request_json(
                 url=url,
@@ -187,6 +196,8 @@ def fetch_citing_work_ids(
                 rate_limiter=rate_limiter,
                 retries=3,
                 allow_redirects=False,  # a redirect's next hop would get the key and mailto too
+                stop_event=stop_event,
+                billable=billable,
             )
 
             results = data.get("results", [])
@@ -201,7 +212,10 @@ def fetch_citing_work_ids(
                     'authors': [a.get('author', {}).get('display_name') for a in work.get('authorships', [])],
                     'year': work.get("publication_year"),
                     'doi': work.get("doi"),
-                    'type': work.get("type")
+                    'type': work.get("type"),
+                    'referenced_works_count': work.get("referenced_works_count"),
+                    'cited_by_count': work.get("cited_by_count"),
+                    'publication_date': work.get("publication_date"),
                 }
                 if include_links:
                     work_details['referenced_works'] = work.get("referenced_works") or []
@@ -264,6 +278,85 @@ def _warn_if_incomplete(result, what):
     if not result.complete:
         print(f"[OpenAlex WARN] {what} incomplete: {len(result)} fetched; {result.errors[0]}")
 
+def _raise_if_stopped(stop_event):
+    """Raise the quota error when another request of the same job has already hit the quota."""
+    if stop_event is not None and stop_event.is_set():
+        raise OpenAlexRateLimitExceeded("OpenAlex quota exhausted; stopped before the next page.")
+
+
+_WORK_DETAIL_SELECT = (
+    "id,title,display_name,authorships,publication_year,doi,type,"
+    "referenced_works_count,cited_by_count,publication_date"
+)
+
+
+def fetch_work_details_batch(
+    ids,
+    rate_limiter,
+    *,
+    include_links,
+    mailto,
+    session=None,
+    timeout=20,
+    api_key=None,
+    select=None,
+    stop_event=None,
+    billable=None,
+    allow_redirects=True,
+):
+    """One ``openalex_id:`` filter request for ``ids`` (at most 100); returns the mapped rows.
+
+    ``per-page`` is the number of ids, so no row is cut off. ``select=None`` asks for the detail
+    fields (plus ``referenced_works``/``cited_by_api_url`` with ``include_links``); a given
+    ``select`` is sent as it is. Every error, OpenAlexRateLimitExceeded included, goes to the
+    caller. ``stop_event``, ``billable`` and ``allow_redirects`` go to ``openalex_request_json``;
+    a set ``stop_event`` raises OpenAlexRateLimitExceeded before the request.
+    """
+    _raise_if_stopped(stop_event)
+    ids_query = "|".join(ids)
+    if select is None:
+        select_fields = _WORK_DETAIL_SELECT
+        if include_links:
+            select_fields += ",referenced_works,cited_by_api_url"
+    else:
+        select_fields = select
+    url = (
+        f"https://api.openalex.org/works?filter=openalex_id:{ids_query}"
+        f"&select={select_fields}&per-page={len(ids)}&mailto={mailto}"
+    )
+    data = openalex_request_json(
+        url=url,
+        params={'api_key': api_key} if api_key else None,
+        headers={"Accept": "application/json"},
+        timeout=timeout,
+        session=session or requests,
+        rate_limiter=rate_limiter,
+        retries=3,
+        allow_redirects=allow_redirects,
+        stop_event=stop_event,
+        billable=billable,
+    )
+    rows = []
+    for work in data.get("results", []):
+        work_details = {
+            'openalex_id': work.get("id"),
+            'title': work.get("display_name"),
+            'authors': [a.get('author', {}).get('display_name') for a in work.get('authorships') or []],
+            'year': work.get("publication_year"),
+            'doi': work.get("doi"),
+            'type': work.get("type"),
+            # Feed the Refs / Cited by columns for expanded works too.
+            'referenced_works_count': work.get("referenced_works_count"),
+            'cited_by_count': work.get("cited_by_count"),
+            'publication_date': work.get("publication_date"),
+        }
+        if include_links:
+            work_details['referenced_works'] = work.get("referenced_works") or []
+            work_details['cited_by_api_url'] = work.get("cited_by_api_url")
+        rows.append(work_details)
+    return rows
+
+
 def fetch_referenced_work_details(
     referenced_work_ids,
     rate_limiter,
@@ -305,41 +398,16 @@ def fetch_referenced_work_details(
         return FetchResult()
 
     def _fetch_batch(work_ids):
-        ids_query = "|".join(work_ids)
-        select_fields = "id,title,display_name,authorships,publication_year,doi,type,referenced_works_count,cited_by_count"
-        if include_links:
-            select_fields += ",referenced_works,cited_by_api_url"
-        url = f"https://api.openalex.org/works?filter=openalex_id:{ids_query}&select={select_fields}&per-page=50&mailto={mailto}"
-        
         try:
-            http = session or requests
-            data = openalex_request_json(
-                url=url,
-                params={'api_key': api_key} if api_key else None,
-                headers={"Accept": "application/json"},
+            batch_results = fetch_work_details_batch(
+                work_ids,
+                rate_limiter,
+                include_links=include_links,
+                mailto=mailto,
+                session=session,
                 timeout=timeout,
-                session=http,
-                rate_limiter=rate_limiter,
-                retries=3,
+                api_key=api_key,
             )
-            
-            batch_results = []
-            for work in data.get("results", []):
-                work_details = {
-                    'openalex_id': work.get("id"),
-                    'title': work.get("display_name"),
-                    'authors': [a.get('author', {}).get('display_name') for a in work.get('authorships', [])],
-                    'year': work.get("publication_year"),
-                    'doi': work.get("doi"),
-                    'type': work.get("type"),
-                    # Feed the Refs / Cited by columns for expanded works too.
-                    'referenced_works_count': work.get("referenced_works_count"),
-                    'cited_by_count': work.get("cited_by_count"),
-                }
-                if include_links:
-                    work_details['referenced_works'] = work.get("referenced_works") or []
-                    work_details['cited_by_api_url'] = work.get("cited_by_api_url")
-                batch_results.append(work_details)
             return batch_results, None, None
 
         except OpenAlexRateLimitExceeded as e:

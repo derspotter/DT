@@ -1018,7 +1018,11 @@ def test_the_cli_fetches_citing_works_only_for_openalex_matches(keyed_env, tmp_p
 
     assert len(out) == 3
     assert out[0]["citing_works_ids"] == [
-        {"openalex_id": "https://openalex.org/W99", "title": None, "authors": [], "year": None, "doi": None, "type": None}
+        {
+            "openalex_id": "https://openalex.org/W99", "title": None, "authors": [], "year": None, "doi": None, "type": None,
+            # D9: the citing mapping carries the count fields and publication_date.
+            "referenced_works_count": None, "cited_by_count": None, "publication_date": None,
+        }
     ]
     assert out[1]["citing_works_ids"] == []
     assert out[2] == _REF_UNMATCHED
