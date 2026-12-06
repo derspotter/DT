@@ -435,6 +435,58 @@ describe('/api/extract-bibliography per-corpus artifacts (BE-60)', () => {
     }
   }, 15_000)
 
+  test("upload gone: own pages the scraper would skip lose to a valid legacy directory (BE-60)", async () => {
+    const { filename, baseName } = stage({ onDisk: false })
+    const own = path.join(bibDir, 'corpora', String(ids.two), baseName)
+    fs.mkdirSync(own, { recursive: true })
+    fs.writeFileSync(path.join(own, '.hidden.pdf'), PDF)
+    fs.writeFileSync(path.join(own, 'X.PDF'), PDF)
+    fs.symlinkSync(path.join(own, 'X.PDF'), path.join(own, 'link.pdf'))
+    fs.mkdirSync(path.join(own, '.hidden-dir'))
+    fs.writeFileSync(path.join(own, '.hidden-dir', 'page_1.pdf'), PDF)
+    const legacy = path.join(bibDir, baseName)
+    writePages(legacy)
+    expect((await extract(filename, ids.two)).status).toBe('success')
+    expect(runsOf('APIscraper_v2.py').map((e) => argAfter(e, '--input-dir'))).toEqual([legacy])
+  }, 15_000)
+
+  test("upload gone: own pages in a nested non-hidden directory still win, as the scraper walks them (BE-60)", async () => {
+    const { filename, baseName } = stage({ onDisk: false })
+    const own = path.join(bibDir, 'corpora', String(ids.two), baseName)
+    writePages(path.join(own, 'chunk'))
+    writePages(path.join(bibDir, baseName))
+    expect((await extract(filename, ids.two)).status).toBe('success')
+    expect(runsOf('APIscraper_v2.py').map((e) => argAfter(e, '--input-dir'))).toEqual([own])
+  }, 15_000)
+
+  test.each([
+    ['mkdir of corpora/', 'mkdirSync', (p) => p === path.join(bibDir, 'corpora')],
+    ['lstat of the legacy directory', 'lstatSync', (p) => path.dirname(String(p)) === bibDir && String(p).endsWith('-paper')],
+    ['realpath in the artifact check', 'realpathSync', (p) => p === bibDir],
+  ])('an EACCES on %s answers the 404 and logs the code and message (SFH 4)', async (_label, method, matches) => {
+    const { filename } = stage()
+    const original = fs[method]
+    const spy = jest.spyOn(fs, method).mockImplementation((...args) => {
+      if (matches(args[0])) {
+        const error = new Error(`EACCES: permission denied, ${method} '${args[0]}'`)
+        error.code = 'EACCES'
+        throw error
+      }
+      return original.apply(fs, args)
+    })
+    const errors = silenced[2]
+    errors.mockClear()
+    try {
+      const res = await post(filename, ids.one)
+      expect([res.status, res.body]).toEqual([404, { error: EXTRACT_MISSING, boot_id: expect.any(String) }])
+    } finally {
+      spy.mockRestore()
+    }
+    const logged = errors.mock.calls.map((call) => call.map(String).join(' '))
+    expect(logged.some((line) => line.includes('EACCES') && line.includes(`EACCES: permission denied, ${method}`))).toBe(true)
+    expect(spawned).toEqual([])
+  }, 15_000)
+
   test('a failed reuse child with no rows ends reason=zero_yield', async () => {
     const { filename, baseName } = stage({ onDisk: false })
     writePages(path.join(bibDir, baseName))

@@ -184,7 +184,8 @@ function checkArtifactPath(root, target) {
       deepest = current;
     }
     return fs.realpathSync(deepest).startsWith(`${rootReal}${path.sep}`);
-  } catch {
+  } catch (error) {
+    console.error(`[artifact-path] check failed for ${target}: ${error?.code ?? 'no code'} ${error?.message ?? error}`);
     return false;
   }
 }
@@ -196,13 +197,35 @@ function ensureCorporaDir() {
   try {
     fs.mkdirSync(dir);
   } catch (error) {
-    if (error?.code !== 'EEXIST') return false;
+    if (error?.code !== 'EEXIST') {
+      console.error(`[artifact-path] mkdir ${dir} failed: ${error?.code ?? 'no code'} ${error?.message ?? error}`);
+      return false;
+    }
   }
   try {
     return fs.lstatSync(dir).isDirectory();
-  } catch {
+  } catch (error) {
+    console.error(`[artifact-path] lstat ${dir} failed: ${error?.code ?? 'no code'} ${error?.message ?? error}`);
     return false;
   }
+}
+
+// True when the scraper would find an input in dir: the rule of
+// _list_input_pdfs (APIscraper_v2.py) for a lowercase-.pdf, non-hidden
+// regular file, walking non-hidden subdirectories and never a symlink
+// (Dirent types come from lstat). Reuse selection uses it, so a directory
+// the scraper would skip never wins.
+function hasScraperInputPdf(dir) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code !== 'ENOENT') console.error(`[artifact-path] readdir ${dir} failed: ${error?.code ?? 'no code'} ${error?.message ?? error}`);
+    return false;
+  }
+  const visible = entries.filter((entry) => !entry.name.startsWith('.'));
+  if (visible.some((entry) => entry.isFile() && entry.name.endsWith('.pdf'))) return true;
+  return visible.some((entry) => entry.isDirectory() && hasScraperInputPdf(path.join(dir, entry.name)));
 }
 
 // A sidecar is read only when it is a regular file, never through a symlink.
@@ -4740,7 +4763,10 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
         fs.lstatSync(legacyDir);
         legacyPresent = true;
       } catch (error) {
-        if (error?.code !== 'ENOENT') legacyPresent = null;
+        if (error?.code !== 'ENOENT') {
+          console.error(`[/api/extract-bibliography] lstat ${legacyDir} failed: ${error?.code ?? 'no code'} ${error?.message ?? error}`);
+          legacyPresent = null;
+        }
       }
     }
     if (
@@ -4765,9 +4791,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
     let reuseDir = null;
     if (!inputExists) {
       const candidates = legacyPresent ? [pagesDir, legacyDir] : [pagesDir];
-      reuseDir = candidates.find(
-        (dir) => fs.existsSync(dir) && fs.readdirSync(dir).some((file) => file.toLowerCase().endsWith('.pdf'))
-      ) || null;
+      reuseDir = candidates.find((dir) => hasScraperInputPdf(dir)) || null;
     }
 
     // 1. Check if we can proceed: either we have the uploaded PDF, or we can reuse extracted pages.
