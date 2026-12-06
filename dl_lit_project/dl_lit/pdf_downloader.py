@@ -1,6 +1,7 @@
 import os
 import requests
 import hashlib
+import threading
 from pathlib import Path
 from .utils import ServiceRateLimiter, get_thread_session
 from .download_path import discard_download, write_staged
@@ -9,6 +10,10 @@ try:
     PYMUPDF_AVAILABLE = True
 except ImportError:
     PYMUPDF_AVAILABLE = False
+
+# PyMuPDF is not thread-safe, and the enrich pool validates downloads on several
+# threads: every fitz call in this process runs under this one lock.
+_FITZ_LOCK = threading.Lock()
 
 # ANSI escape codes for colors
 GREEN = '\033[92m'
@@ -53,7 +58,7 @@ class PDFDownloader:
         min_pages = 20 if ref_type_val == "book" else 1
 
         try:
-            with fitz.open(stream=content, filetype="pdf") as doc:
+            with _FITZ_LOCK, fitz.open(stream=content, filetype="pdf") as doc:
                 if doc.is_encrypted:
                     return False
                 if doc.page_count < min_pages:
