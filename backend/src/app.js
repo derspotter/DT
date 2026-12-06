@@ -140,6 +140,79 @@ function clampUtf8Name(name, maxBytes) {
   stem = stem.replace(/[.\s]+$/u, '');
   return (stem + ext) || 'upload';
 }
+
+// multer 2.0.2 does not pass busboy's defParamCharset, so a plain
+// filename="…" parameter arrives as busboy's latin1 reading of the UTF-8 bytes
+// the browser sent. Re-decode those bytes as UTF-8 when they are valid UTF-8.
+// A name with any char above U+00FF came from filename* and is already decoded.
+// A name made only of chars up to U+00FF cannot be told apart from an
+// extended one, so a filename* name like 'MÃ¼ller.pdf' becomes 'Müller.pdf'
+// (accepted, spec D6). ignoreBOM keeps a leading U+FEFF.
+export function recoverUtf8Name(value) {
+  const text = String(value ?? '');
+  if (/[^\u0000-\u00ff]/u.test(text)) return text;
+  const bytes = Buffer.from(text, 'latin1');
+  if (!bytes.some((byte) => byte >= 0x80)) return text;
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return text;
+  }
+}
+
+// True when every existing component of target below root is a real
+// directory (lstat, no symlinks) and the deepest existing one resolves
+// strictly inside root (never root itself). Missing trailing components are
+// fine: the extraction creates them. Any error answers false.
+function checkArtifactPath(root, target) {
+  try {
+    const rootReal = fs.realpathSync(root);
+    const rel = path.relative(root, target);
+    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
+    let current = root;
+    let deepest = root;
+    for (const part of rel.split(path.sep)) {
+      current = path.join(current, part);
+      let stat;
+      try {
+        stat = fs.lstatSync(current);
+      } catch (error) {
+        if (error?.code === 'ENOENT') break;
+        throw error;
+      }
+      if (!stat.isDirectory()) return false;
+      deepest = current;
+    }
+    return fs.realpathSync(deepest).startsWith(`${rootReal}${path.sep}`);
+  } catch {
+    return false;
+  }
+}
+
+// BIB_OUTPUT_DIR/corpora, created on first use (start-up creates only
+// BIB_OUTPUT_DIR); true only when it is a real directory, not a symlink.
+function ensureCorporaDir() {
+  const dir = path.join(BIB_OUTPUT_DIR, 'corpora');
+  try {
+    fs.mkdirSync(dir);
+  } catch (error) {
+    if (error?.code !== 'EEXIST') return false;
+  }
+  try {
+    return fs.lstatSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+// A sidecar is read only when it is a regular file, never through a symlink.
+function isRegularFile(filePath) {
+  try {
+    return fs.lstatSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
 const GET_BIB_PAGES_SCRIPT = path.join(DL_LIT_CODE_DIR, 'get_bib_pages.py');
 const API_SCRAPER_SCRIPT = path.join(DL_LIT_CODE_DIR, 'APIscraper_v2.py');
 const DEFAULT_DB_PATH = path.join(DL_LIT_PROJECT_DIR, 'data', 'literature.db');
@@ -4473,7 +4546,9 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
       // Strip any directory components from the client-supplied name so a crafted
       // multipart filename (e.g. "../../etc/x") cannot escape uploadDir. Normalize
       // backslashes first so Windows-style separators are handled on POSIX too.
-      const safeOriginalName = path.basename(String(file.originalname || '').replace(/\\/g, '/')) || 'upload';
+      // Decode first (FE-72), so the sanitization sees the real characters.
+      const originalName = recoverUtf8Name(String(file.originalname || ''));
+      const safeOriginalName = path.basename(originalName.replace(/\\/g, '/')) || 'upload';
       // A UUID makes the name unique by construction; staged_uploads, not the
       // name, binds the file to its uploader.
       cb(null, `${crypto.randomUUID()}-${clampUtf8Name(safeOriginalName, STAGED_NAME_MAX_BYTES)}`);
@@ -4571,21 +4646,47 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
       return sendServerError(req, res, '/api/extract-bibliography', error, 'Failed to start bibliography extraction');
     }
     const baseName = path.basename(filename, path.extname(filename)); // stable ingest_source
-    const existingPagesDir = path.join(BIB_OUTPUT_DIR, baseName);
+
+    // Each corpus extracts into its own page directory, and every artifact
+    // path is checked before anything is read or enqueued (BE-60, spec D7).
+    // The task below uses these checked paths and never rebuilds them.
+    const outputDir = path.join(BIB_OUTPUT_DIR, 'corpora', corpusTag);
+    const pagesDir = path.join(outputDir, baseName);
+    if (
+      !ensureCorporaDir() ||
+      path.dirname(pagesDir) !== outputDir ||
+      !checkArtifactPath(BIB_OUTPUT_DIR, outputDir) ||
+      !checkArtifactPath(BIB_OUTPUT_DIR, pagesDir)
+    ) {
+      console.error(`[/api/extract-bibliography] Artifact path refused: ${pagesDir}`);
+      return res.status(404).json({ error: EXTRACTION_UPLOAD_MISSING });
+    }
 
     console.log(`[/api/extract-bibliography] Received request for: ${filename}`);
     console.log(`[/api/extract-bibliography] Input PDF path: ${inputPdfPath}`);
-    console.log(`[/api/extract-bibliography] Final bib output dir: ${BIB_OUTPUT_DIR}`);
+    console.log(`[/api/extract-bibliography] Page output dir: ${outputDir}`);
 
     const inputExists = fs.existsSync(inputPdfPath);
-    const pagesExist =
-      fs.existsSync(existingPagesDir) &&
-      fs.readdirSync(existingPagesDir).some((file) => file.toLowerCase().endsWith('.pdf'));
+    // With the upload gone, reuse extracted pages: the corpus's own first,
+    // else the legacy shared BIB_OUTPUT_DIR/<baseName> (a real directory
+    // directly under the root, so only the name 'corpora' could reach another
+    // corpus's pages). Another corpus's directory is never reused.
+    let reuseDir = null;
+    if (!inputExists) {
+      const legacyDir = path.join(BIB_OUTPUT_DIR, baseName);
+      const candidates = [pagesDir];
+      if (baseName !== 'corpora' && path.dirname(legacyDir) === BIB_OUTPUT_DIR && checkArtifactPath(BIB_OUTPUT_DIR, legacyDir)) {
+        candidates.push(legacyDir);
+      }
+      reuseDir = candidates.find(
+        (dir) => fs.existsSync(dir) && fs.readdirSync(dir).some((file) => file.toLowerCase().endsWith('.pdf'))
+      ) || null;
+    }
 
     // 1. Check if we can proceed: either we have the uploaded PDF, or we can reuse extracted pages.
-    if (!inputExists && !pagesExist) {
+    if (!inputExists && !reuseDir) {
       console.error(`[/api/extract-bibliography] Input PDF not found: ${inputPdfPath}`);
-      console.error(`[/api/extract-bibliography] No existing extracted pages found in: ${existingPagesDir}`);
+      console.error(`[/api/extract-bibliography] No existing extracted pages found in: ${pagesDir} or the legacy directory`);
       return res.status(404).json({ error: EXTRACTION_UPLOAD_MISSING });
     }
 
@@ -4719,6 +4820,23 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
             return true;
           };
 
+          // References this run produced are counted for its own corpus only,
+          // so rows another corpus's run wrote never count as this run's
+          // yield (BE-60). Every success path compares a count taken before
+          // its scraper call with one taken after.
+          const countIngestEntries = () => {
+            try {
+              if (!tableExists(authDb, 'ingest_entries')) return 0;
+              return Number(
+                authDb
+                  .prepare('SELECT COUNT(*) AS c FROM ingest_entries WHERE ingest_source = ? AND corpus_id IS ?')
+                  .get(baseName, corpusId ? Number(corpusId) : null)?.c || 0
+              );
+            } catch {
+              return 0;
+            }
+          };
+
           const runInlineFallback = async (reason) => {
             if (!inputExists) {
               console.error(`[/api/extract-bibliography] Cannot run inline fallback: input PDF missing (${inputPdfPath}).`);
@@ -4732,6 +4850,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
             send(
               `[/api/extract-bibliography][corpus=${corpusTag}] Triggering inline citation fallback (${why}, chunk_pages=${chunkPages || 0}).`
             );
+            const beforeCount = countIngestEntries();
             const ok = await runApiScraper({
               inputPdf: inputPdfPath,
               extractMode: 'inline',
@@ -4740,19 +4859,22 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
               inlineModelOverride: inlineModels.pro,
               label: 'APIscraper inline fallback',
             });
-            if (ok) {
-              sendExtractionSignal({ status: 'success', mode: 'inline', reason: why });
+            if (!ok) return false;
+            if (countIngestEntries() - beforeCount <= 0) {
+              send(`[/api/extract-bibliography][corpus=${corpusTag}] Inline fallback produced 0 references.`);
+              return false;
             }
-            return ok;
+            sendExtractionSignal({ status: 'success', mode: 'inline', reason: why });
+            return true;
           };
 
           // Fast-path: if the upload is missing but we already have extracted page PDFs, run the scraper only.
-          if (!inputExists && pagesExist) {
-            console.log(`[/api/extract-bibliography] Upload missing; reusing extracted pages in ${existingPagesDir}`);
-            send(`[/api/extract-bibliography][corpus=${corpusTag}] Upload missing; reusing extracted pages in ${existingPagesDir}`);
+          if (reuseDir) {
+            console.log(`[/api/extract-bibliography] Upload missing; reusing extracted pages in ${reuseDir}`);
+            send(`[/api/extract-bibliography][corpus=${corpusTag}] Upload missing; reusing extracted pages in ${reuseDir}`);
             try {
-              const sourceMetadataPath = path.join(existingPagesDir, 'source_metadata.json');
-              if (fs.existsSync(sourceMetadataPath)) {
+              const sourceMetadataPath = path.join(reuseDir, 'source_metadata.json');
+              if (isRegularFile(sourceMetadataPath)) {
                 const parsed = JSON.parse(fs.readFileSync(sourceMetadataPath, 'utf8'));
                 const sourceMetadata = normalizeIngestSourceMetadata(parsed?.source_metadata);
                 if (sourceMetadata) {
@@ -4771,13 +4893,20 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
               console.warn(`[/api/extract-bibliography] Failed to read source metadata sidecar from reused pages: ${sourceMetaErr?.message || sourceMetaErr}`);
               send(`[/api/extract-bibliography][corpus=${corpusTag}] Source metadata sidecar could not be loaded from reused pages.`);
             }
+            const beforeCount = countIngestEntries();
             runApiScraper({
-              inputDir: existingPagesDir,
+              inputDir: reuseDir,
               extractMode: 'page',
               label: 'APIscraper (reused pages)',
             })
               .then((ok) => {
-                sendExtractionSignal({ status: ok ? 'success' : 'failed', mode: 'page_reuse' });
+                if (!ok) {
+                  sendExtractionSignal({ status: 'failed', mode: 'page_reuse' });
+                } else if (countIngestEntries() - beforeCount <= 0) {
+                  sendExtractionSignal({ status: 'failed', mode: 'page_reuse', reason: 'zero_yield' });
+                } else {
+                  sendExtractionSignal({ status: 'success', mode: 'page_reuse' });
+                }
               })
               .catch((error) => {
                 console.error(`[/api/extract-bibliography] Reused-page extraction failed for ${filename}:`, error);
@@ -4793,7 +4922,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
           // 3. Run get_bib_pages.py in background
           const getPagesArgs = [
             '--input-pdf', inputPdfPath,
-            '--output-dir', BIB_OUTPUT_DIR
+            '--output-dir', outputDir
           ];
           if (sharedUploadedFileName) {
             getPagesArgs.push('--uploaded-file-name', sharedUploadedFileName);
@@ -4832,8 +4961,8 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
                 // get_bib_pages now writes source_metadata.json from the same Gemini call
                 // that detects reference sections; ingest it before page/inline extraction.
                 try {
-                  const sourceMetadataPath = path.join(existingPagesDir, 'source_metadata.json');
-                  if (fs.existsSync(sourceMetadataPath)) {
+                  const sourceMetadataPath = path.join(pagesDir, 'source_metadata.json');
+                  if (isRegularFile(sourceMetadataPath)) {
                     const parsed = JSON.parse(fs.readFileSync(sourceMetadataPath, 'utf8'));
                     const sourceMetadata = normalizeIngestSourceMetadata(parsed?.source_metadata);
                     if (sourceMetadata) {
@@ -4858,7 +4987,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
                 }
 
                 // Proceed to page-level parsing when extracted pages exist; otherwise fallback to inline citation extraction.
-                const jsonSubDir = existingPagesDir;
+                const jsonSubDir = pagesDir;
                 const pageFiles = fs.existsSync(jsonSubDir)
                   ? fs.readdirSync(jsonSubDir).filter((file) => file.endsWith('.pdf'))
                   : [];
@@ -4878,18 +5007,6 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
                 // that "succeeds" (exit 0) but yields nothing escalates to a
                 // stronger model instead of silently reporting success. Cheap by
                 // default; escalate only when the cheap model returns nothing.
-                const countIngestEntries = () => {
-                  try {
-                    if (!tableExists(authDb, 'ingest_entries')) return 0;
-                    return Number(
-                      authDb
-                        .prepare('SELECT COUNT(*) AS c FROM ingest_entries WHERE ingest_source = ?')
-                        .get(baseName)?.c || 0
-                    );
-                  } catch {
-                    return 0;
-                  }
-                };
                 const beforeCount = countIngestEntries();
                 const runPageMode = async (pageLabel, extractModelOverride = null) => {
                   await runApiScraper({
@@ -4945,7 +5062,7 @@ export function createApp({ broadcast, broadcastEvent, mailTransport, loginLimit
                   return;
                 }
 
-                console.log(`[/api/extract-bibliography] Bibliography extraction complete for ${filename} (${produced} reference(s) via ${producedMode}). Output in ${BIB_OUTPUT_DIR}.`);
+                console.log(`[/api/extract-bibliography] Bibliography extraction complete for ${filename} (${produced} reference(s) via ${producedMode}). Output in ${pagesDir}.`);
                 send(`[/api/extract-bibliography][corpus=${corpusTag}] Bibliography extraction complete for ${filename} (${produced} reference(s)).`);
                 sendExtractionSignal({ status: 'success', mode: producedMode });
               } catch (error) {

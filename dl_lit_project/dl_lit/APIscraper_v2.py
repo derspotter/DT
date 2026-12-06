@@ -9,7 +9,6 @@ Accepted inputs:
 import argparse
 import concurrent.futures
 from contextlib import nullcontext
-import glob
 import json
 import os
 import re
@@ -1030,6 +1029,26 @@ def process_single_pdf_chunked(
         if temp_chunk_dir and os.path.exists(temp_chunk_dir):
             shutil.rmtree(temp_chunk_dir, ignore_errors=True)
 
+def _list_input_pdfs(input_dir) -> list[str]:
+    """The `.pdf` files under input_dir, sorted by full path.
+
+    Symlinks are never followed: os.walk does not descend symlinked
+    directories and symlinked files are skipped. Hidden directories and files
+    (leading dot) are skipped, as the earlier recursive glob skipped them.
+    """
+    found: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(input_dir, followlinks=False):
+        dirnames[:] = [name for name in dirnames if not name.startswith(".")]
+        for name in filenames:
+            if name.startswith(".") or not name.endswith(".pdf"):
+                continue
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                continue
+            found.append(full)
+    return sorted(found)
+
+
 def process_directory_v2(
     input_dir,
     db_manager: DatabaseManager,
@@ -1045,8 +1064,7 @@ def process_directory_v2(
     print(f"[INFO] Processing directory: {input_dir}", flush=True)
 
 
-    # Find all PDFs recursively using glob
-    pdf_files = sorted(glob.glob(os.path.join(input_dir, "**/*.pdf"), recursive=True))
+    pdf_files = _list_input_pdfs(input_dir)
     print(f"[INFO] Found {len(pdf_files)} PDF files in {input_dir} and its subdirectories.", flush=True)
     if not pdf_files:
         print("[WARNING] No PDF files found to process. Exiting.", flush=True)
