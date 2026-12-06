@@ -238,6 +238,7 @@ export function ensureWorkSortKeys(db) {
 const STALE_PROBE = 'SELECT 1 FROM work_sort_keys WHERE search_text IS NULL LIMIT 1'
 const isBusy = (error) => typeof error?.code === 'string' && error.code.startsWith('SQLITE_BUSY')
 const REFRESH_LIMIT = 1000
+const asNumber = (value) => (typeof value === 'bigint' ? Number(value) : value)
 
 // Runs fn with busy_timeout 0 and restores the connection's timeout after, so
 // a held lock fails at once instead of blocking the event loop.
@@ -274,18 +275,27 @@ function refreshBatch(db, limit) {
   try {
     if (!tableExists(db, 'work_sort_keys')) return { updated: 0, busy: false, remaining: false }
     const batch = db.transaction(() => {
+      // work_id is read and bound as a BigInt: an INTEGER PRIMARY KEY above
+      // 2^53 would otherwise round to a neighbour's id. The text columns get
+      // the number the listing's fallback functions see, so the keys match.
       const stale = db.prepare(`SELECT k.work_id, w.id AS id, w.title, w.authors, w.source
         FROM work_sort_keys k LEFT JOIN works w ON w.id = k.work_id
-        WHERE k.search_text IS NULL LIMIT ?`).all(limit)
+        WHERE k.search_text IS NULL LIMIT ?`).safeIntegers(true).all(limit)
       const update = db.prepare('UPDATE work_sort_keys SET title_key = ?, authors_key = ?, source_key = ?, search_text = ? WHERE work_id = ?')
       const drop = db.prepare('DELETE FROM work_sort_keys WHERE work_id = ?')
+      let written = 0
       for (const row of stale) {
+        const title = asNumber(row.title)
+        const authors = asNumber(row.authors)
+        const source = asNumber(row.source)
         // A key whose work is gone (no trigger removed it) is dropped, so it
         // cannot keep the job busy.
-        if (row.id === null) drop.run(row.work_id)
-        else update.run(strOrEmpty(row.title).toLowerCase(), authorsSortKey(row.authors), strOrEmpty(row.source).toLowerCase(), searchableText(row.title, row.authors, row.source), row.work_id)
+        if (row.id === null) written += drop.run(row.work_id).changes
+        else written += update.run(strOrEmpty(title).toLowerCase(), authorsSortKey(authors), strOrEmpty(source).toLowerCase(), searchableText(title, authors, source), row.work_id).changes
       }
-      return { updated: stale.length, busy: false, remaining: Boolean(db.prepare(STALE_PROBE).get()) }
+      // `updated` counts rows actually written, so a batch that changed
+      // nothing never counts as progress.
+      return { updated: written, busy: false, remaining: Boolean(db.prepare(STALE_PROBE).get()) }
     })
     return batch.immediate()
   } catch (error) {
@@ -294,18 +304,34 @@ function refreshBatch(db, limit) {
   }
 }
 
-// Background fill: after a committed batch that left stale rows, the next one
-// runs on setImmediate (requests are served in between). Startup, an idle
-// table and SQLITE_BUSY (batch or probe) all go through the unref'd delayed
-// poll, whose probe is an index lookup run without lock wait, so a held lock
-// never blocks the event loop or causes a hot retry loop.
+// Background fill: after a committed batch that wrote rows and left stale
+// ones, the next one runs on setImmediate (requests are served in between).
+// Startup, an idle table, a batch that wrote nothing and SQLITE_BUSY (batch or
+// probe) all go through the unref'd delayed poll, whose probe is an index
+// lookup run without lock wait, so a held lock never blocks the event loop or
+// causes a hot retry loop. Any other error logs its code and stack once, then
+// backs off (pollMs doubling, at most 10 min) with a repeat count in each
+// later log line, until a batch or an idle probe succeeds.
+const MAX_BACKOFF_MS = 10 * 60 * 1000
 export function startWorkSortKeyRefresh(db, { pollMs = 5000 } = {}) {
   let stopped = false
   let immediate = null
   let timer = null
+  let failures = 0
   const later = () => {
-    timer = setTimeout(poll, pollMs)
+    const delay = failures ? Math.min(pollMs * 2 ** (failures - 1), MAX_BACKOFF_MS) : pollMs
+    timer = setTimeout(poll, delay)
     timer.unref?.()
+  }
+  const failed = (step, error) => {
+    failures += 1
+    const code = error?.code ?? 'no code'
+    if (failures === 1) {
+      console.error(`[work-sort-keys] ${step} failed (${code}):`, error?.stack ?? String(error))
+    } else {
+      const next = Math.min(pollMs * 2 ** (failures - 1), MAX_BACKOFF_MS)
+      console.error(`[work-sort-keys] ${step} failed again (${code}, repeat ${failures}): ${error?.message ?? error}; next attempt in ${next / 1000} s`)
+    }
   }
   const run = () => {
     immediate = null
@@ -313,8 +339,9 @@ export function startWorkSortKeyRefresh(db, { pollMs = 5000 } = {}) {
     let result
     try {
       result = refreshWorkSortKeys(db)
+      failures = 0
     } catch (error) {
-      console.error(`[work-sort-keys] refresh failed: ${error?.message ?? error}`)
+      failed('refresh', error)
       result = { updated: 0, busy: false, remaining: false }
     }
     if (!result.busy && result.remaining && result.updated > 0) {
@@ -329,9 +356,11 @@ export function startWorkSortKeyRefresh(db, { pollMs = 5000 } = {}) {
     if (stopped) return
     let stale = false
     try {
-      stale = probeStaleWorkSortKeys(db).stale
+      const probe = probeStaleWorkSortKeys(db)
+      stale = probe.stale
+      if (!stale && !probe.busy) failures = 0
     } catch (error) {
-      console.error(`[work-sort-keys] probe failed: ${error?.message ?? error}`)
+      failed('probe', error)
     }
     if (stale) run()
     else later()

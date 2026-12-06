@@ -460,6 +460,120 @@ describe('startWorkSortKeyRefresh', () => {
     }
   })
 
+  test('64-bit work ids keep their own key, and the job goes idle (BE-03)', () => {
+    const { db } = buildDb(0, { refresh: false })
+    const big = [9007199254740992n, 9007199254740993n]
+    const insert = db.prepare('INSERT INTO works (id, title, authors, source) VALUES (?, ?, ?, ?)')
+    insert.run(big[0], 'Even Title', JSON.stringify(['Even Author']), 'Even Venue')
+    insert.run(big[1], 'Odd Title', JSON.stringify(['Odd Author']), 'Odd Venue')
+    jest.useFakeTimers()
+    const immediates = jest.spyOn(global, 'setImmediate')
+    const job = startWorkSortKeyRefresh(db)
+    try {
+      jest.advanceTimersByTime(5000)
+      jest.runOnlyPendingTimers()
+      const keys = db.prepare('SELECT work_id, title_key, authors_key, source_key, search_text FROM work_sort_keys ORDER BY work_id')
+        .safeIntegers(true).all()
+      expect(keys).toEqual([
+        { work_id: big[0], title_key: 'even title', authors_key: 'even author', source_key: 'even venue', search_text: 'even title ["even author"] even venue' },
+        { work_id: big[1], title_key: 'odd title', authors_key: 'odd author', source_key: 'odd venue', search_text: 'odd title ["odd author"] odd venue' },
+      ])
+      // Idle: no batch was chained, and later polls find nothing to do.
+      expect(immediates).not.toHaveBeenCalled()
+      jest.advanceTimersByTime(60_000)
+      expect(immediates).not.toHaveBeenCalled()
+      expect(jest.getTimerCount()).toBe(1)
+    } finally {
+      job.stop()
+      immediates.mockRestore()
+      db.close()
+    }
+  })
+
+  test('a batch that wrote no row is not chained on setImmediate, even with stale rows left (BE-03)', () => {
+    const { db } = buildDb(3, { refresh: false })
+    // Every write to the key of work 2 is silently ignored: it stays stale.
+    db.exec(`CREATE TRIGGER test_freeze_key BEFORE UPDATE ON work_sort_keys WHEN OLD.work_id = 2
+      BEGIN SELECT RAISE(IGNORE); END`)
+    jest.useFakeTimers()
+    const immediates = jest.spyOn(global, 'setImmediate')
+    const job = startWorkSortKeyRefresh(db)
+    try {
+      // The first batch writes works 1 and 3, so the next one is chained.
+      jest.advanceTimersByTime(5000)
+      expect(staleCount(db)).toBe(1)
+      expect(immediates).toHaveBeenCalledTimes(1)
+      // The chained batch writes nothing: back to the delayed poll, no hot loop.
+      jest.runOnlyPendingTimers()
+      expect(refreshWorkSortKeys(db)).toEqual({ updated: 0, busy: false, remaining: true })
+      jest.advanceTimersByTime(60_000)
+      expect(immediates).toHaveBeenCalledTimes(1)
+      expect(jest.getTimerCount()).toBe(1)
+    } finally {
+      job.stop()
+      immediates.mockRestore()
+      db.close()
+    }
+  })
+
+  test('a non-busy error logs code and stack once, then backs off 5 s doubling up to 10 min, and resets on success (SFH 6)', () => {
+    const { db } = buildDb(5, { refresh: false })
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => {})
+    // Each batch opens with BEGIN IMMEDIATE: record it, and fail it while `failing`.
+    let failing = true
+    const attempts = []
+    const proto = Object.getPrototypeOf(db.prepare('SELECT 1'))
+    const originalRun = proto.run
+    proto.run = function (...args) {
+      if (this.database === db && /^BEGIN IMMEDIATE/i.test(this.source)) {
+        attempts.push(Date.now())
+        if (failing) {
+          const error = new Error('attempt to write a readonly database')
+          error.code = 'SQLITE_READONLY'
+          throw error
+        }
+      }
+      return originalRun.apply(this, args)
+    }
+    jest.useFakeTimers()
+    const start = Date.now()
+    const job = startWorkSortKeyRefresh(db)
+    const since = () => attempts.map((t) => t - start)
+    try {
+      // Attempts at 5 s, then +5, +10, +20 ... doubling, capped at 600 s.
+      jest.advanceTimersByTime(1_840_000)
+      expect(since()).toEqual([5000, 10_000, 20_000, 40_000, 80_000, 160_000, 320_000, 640_000, 1_240_000, 1_840_000])
+      expect(errors).toHaveBeenCalledTimes(10)
+      const first = errors.mock.calls[0].join(' ')
+      expect(first).toContain('SQLITE_READONLY')
+      expect(first).toMatch(/\n\s+at /)
+      errors.mock.calls.slice(1).forEach((call, i) => {
+        const line = call.join(' ')
+        expect(line).toContain('SQLITE_READONLY')
+        expect(line).toContain(`repeat ${i + 2}`)
+        expect(line).not.toMatch(/\n\s+at /)
+      })
+      // The next attempt succeeds: keys filled, backoff and log state reset.
+      failing = false
+      jest.advanceTimersByTime(600_000)
+      expect(staleCount(db)).toBe(0)
+      failing = true
+      attempts.length = 0
+      errors.mockClear()
+      db.prepare("UPDATE works SET title = 'Again' WHERE id = 3").run()
+      const resumed = Date.now()
+      jest.advanceTimersByTime(15_000)
+      expect(attempts.map((t) => t - resumed)).toEqual([5000, 10_000])
+      expect(errors.mock.calls[0].join(' ')).toMatch(/\n\s+at /)
+      expect(errors.mock.calls[1].join(' ')).toContain('repeat 2')
+    } finally {
+      job.stop()
+      proto.run = originalRun
+      errors.mockRestore()
+      db.close()
+    }
+  })
+
   test('stop() cancels the pending batch', () => {
     const { db } = buildDb(10, { refresh: false })
     jest.useFakeTimers()
